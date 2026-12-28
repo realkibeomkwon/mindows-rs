@@ -8,10 +8,10 @@ use windows_sys::Win32::UI::{
 };
 
 // Keep the Win32 accessibility providers while the parent paints the WPF-style controls.
-const SLIDER: usize = 8;
+const SLIDER: usize = TABS.len() + 1;
 const TBM_GETPOS: u32 = WM_USER;
-const NUMBER: usize = 9;
-const ROW: usize = 10;
+const NUMBER: usize = SLIDER + 1;
+const ROW: usize = NUMBER + 1;
 thread_local! {
     static SYNC_NUMBER: Cell<bool> = const { Cell::new(false) };
 }

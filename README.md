@@ -2,6 +2,12 @@
 
 Windows 11 x64용 Rust 메뉴 바와 Dock입니다. Win32, GDI+, Windows Composition을 사용합니다. 전환 범위와 실측 결과, 남은 차이는 [MIGRATION.md](MIGRATION.md)에 기록합니다.
 
+## AI 사용량
+
+설정의 **AI 사용량**에서 메뉴 막대 잔여량을 켜거나 끕니다. 서비스 관리는 `UsageBar.Settings.v1`을 지원하는 UsageBar를 함께 실행해야 합니다. 이전 버전에서는 잔여량과 팝업만 사용할 수 있습니다.
+
+서비스 이름을 누르면 연결 상태, 요금제, 마지막 업데이트와 새로고침이 표시됩니다. 로그인과 다시 로그인은 해당 서비스 CLI에서 진행합니다. Antigravity는 로그인 후 `/exit`로 종료합니다. 서비스별 표시 및 자동 실행 설정은 UsageBar와 공유하며, 전체 표시 여부는 Mindows에 저장됩니다. `--test-ui`에서는 UsageBar를 변경하는 버튼이 비활성화됩니다.
+
 ## 전체 UI 실행과 복구
 
 기존 Mindows를 로고 메뉴에서 종료한 뒤 일반 권한으로 실행합니다. 두 앱은 단일 실행 잠금과 %APPDATA%\Mindows 설정 폴더를 공유합니다.

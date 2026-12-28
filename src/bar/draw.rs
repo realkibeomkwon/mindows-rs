@@ -362,7 +362,6 @@ pub(super) unsafe fn render(h: HWND) {
         .hash(&mut state);
     let mut partial = false;
     crate::with_tray(|icons, usage| {
-        usage.hash(&mut state);
         let order = list(&cfg, "TrayOrder");
         let hidden = list(&cfg, "HiddenTrayIcons");
         let providers = list(&cfg, "UsageOrder");
@@ -378,7 +377,13 @@ pub(super) unsafe fn render(h: HWND) {
         if max != 0 {
             overflow.extend(tray.drain(..tray.len().saturating_sub(max)))
         }
-        let mut users = usage.iter().collect::<Vec<_>>();
+        let visible = if cfg["ShowUsage"] == false {
+            &[]
+        } else {
+            usage
+        };
+        visible.hash(&mut state);
+        let mut users = visible.iter().collect::<Vec<_>>();
         if !primary {
             tray.clear();
             overflow.clear();
@@ -932,6 +937,25 @@ fn monochrome_tint_preserves_color_and_alpha() {
     let mut colored = [0xffff0000, 0xff000000, 0xff000000, 0xff000000];
     tint(&mut colored, 2, 0, 0, 2);
     assert_eq!(colored[1], 0xff000000);
+}
+#[test]
+fn usage_logos_preserve_settings_dpi_and_color() {
+    unsafe {
+        let _g = crate::icons::GdiPlus::start().unwrap();
+        let s = Surface::new(64, 24).unwrap();
+        PatBlt(s.dc, 0, 0, 64, 24, BLACKNESS);
+        let mut g = null_mut();
+        assert_eq!(gp::GdipCreateFromHDC(s.dc, &mut g), 0);
+        gp::GdipScaleWorldTransform(g, 2., 2., gp::MatrixOrderAppend);
+        for x in [2, 20] {
+            assert!(usage_logo(g, "M1 1H5V5H1Z", x, 2, 8, 0xffcd3412));
+        }
+        gp::GdipDeleteGraphics(g);
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts(s.bits, 64 * 24);
+        let rgb = |x: usize| pixels[12 * 64 + x] & 0xffffff;
+        assert_eq!((rgb(12), rgb(30), rgb(48)), (0xcd3412, 0, 0xcd3412));
+    }
 }
 #[test]
 fn logo_gradient_and_control_cutouts() {

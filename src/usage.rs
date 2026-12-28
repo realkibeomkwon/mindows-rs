@@ -1,3 +1,6 @@
+#[path = "usage_settings.rs"]
+pub mod settings;
+
 use serde_json::Value;
 use std::{env, fs::File, io::Read, path::PathBuf, time::Duration};
 use windows_sys::{
@@ -33,6 +36,11 @@ pub fn load() -> Vec<Item> {
 }
 
 fn read() -> Option<Vec<Item>> {
+    let (data, pid, window) = status()?;
+    Some(items(data["providers"].as_array()?, pid, window))
+}
+
+fn status() -> Option<(Value, u32, HWND)> {
     let path = PathBuf::from(env::var_os("LOCALAPPDATA")?).join(r"UsageBar\status.json");
     let file = File::open(path).ok()?;
     // UsageBar refreshes every five minutes. After three missed writes treat the file as stale.
@@ -47,7 +55,7 @@ fn read() -> Option<Vec<Item>> {
     if !valid(pid, window) {
         return None;
     }
-    Some(items(data["providers"].as_array()?, pid, window))
+    Some((data, pid, window))
 }
 
 fn items(providers: &[Value], pid: u32, window: HWND) -> Vec<Item> {

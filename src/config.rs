@@ -31,7 +31,7 @@ fn defaults() -> Value {
     json!({
         "Pinned":[], "DockIconSize":48, "DockMagnification":true,
         "MenuBarTransparent":true, "ShowBtcTicker":true, "DockAutoHide":false,
-        "DockAutoHideAnimation":true, "TrayOrder":null, "UsageOrder":[],
+        "DockAutoHideAnimation":true, "TrayOrder":null, "UsageOrder":[], "ShowUsage":true,
         "HiddenTrayIcons":[], "MaxTrayIcons":0,
         "HotCorners":vec![json!({"Action":"None","Modifiers":"None"});4],
         "DesktopShortcuts":desktop,
@@ -432,6 +432,8 @@ mod tests {
             "HiddenTrayIcons":["junk","떇翾:151:t",":151:t",r"C:\a\b.exe:1:x:y","489e4494-0a9d-49b5-b9a0-c53c469d4aa3"]}),
         );
         assert_eq!(d["Unknown"], 42);
+        assert_eq!(d["ShowUsage"], true);
+        assert_eq!(normalize(json!({"ShowUsage":false}))["ShowUsage"], false);
         assert_eq!(d["DockIconSize"], 96.);
         assert_eq!(d["MaxTrayIcons"], 0);
         assert_eq!(d["HotCorners"].as_array().unwrap().len(), 4);

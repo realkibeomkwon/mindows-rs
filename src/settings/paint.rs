@@ -1,4 +1,5 @@
 use super::*;
+mod usage;
 
 struct Canvas {
     g: *mut gp::GpGraphics,
@@ -255,7 +256,8 @@ impl Canvas {
                 card(y, 46);
                 card(y + 66, 47 * (row_count() as i32 - 1).max(1) - 1);
             }
-            4 => {
+            AI => return self.ai(width, &d),
+            5 => {
                 card(y, 122);
                 let mid = (width + 220) / 2;
                 let half = corner_half(width);
@@ -279,9 +281,9 @@ impl Canvas {
                 }
                 return;
             }
-            5 | 6 => {
+            6 | 7 => {
                 card(y, 422);
-                let msg = if page == 5 {
+                let msg = if page == 6 {
                     let mut len = 0;
                     RegGetValueW(HKEY_CURRENT_USER,w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"),w!("VirtualDesktopIDs"),RRF_RT_REG_BINARY,null_mut(),null_mut(),&mut len);
                     format!("현재 데스크탑은 {}개입니다. Ctrl+Win+D로 새 데스크탑을 추가할 수 있습니다.",(len/16).max(1))
@@ -300,13 +302,13 @@ impl Canvas {
             if i > 0 && !(page == 2 && i == 2 || page == 3 && i == 1) {
                 self.rect([262, t - 1, right - 262, 1], 0, self.line);
             }
-            if page >= 5 {
-                let label = if page == 5 {
+            if page >= 6 {
+                let label = if page == 6 {
                     format!("데스크탑 {}", i + 1)
                 } else {
                     LAYOUT[i].into()
                 };
-                let failed = shell::shortcut_failed(page == 6, i);
+                let failed = shell::shortcut_failed(page == 7, i);
                 self.text(
                     &label,
                     [262, t, right - 390, if failed { 27 } else { 46 }],
@@ -413,7 +415,8 @@ impl Canvas {
         };
         self.rect([0, 0, 220, height], 0, bg);
         let colors = [
-            0xff8e8e93, 0xff32ade6, 0xff5e5ce6, 0xffff9500, 0xff34c759, 0xff007aff, 0xffaf52de,
+            0xff8e8e93, 0xff32ade6, 0xff5e5ce6, 0xffff9500, 0xff00a398, 0xff34c759, 0xff007aff,
+            0xffaf52de,
         ];
         for (i, title) in TABS.iter().enumerate() {
             let y = 17 + i as i32 * 40;
@@ -437,9 +440,15 @@ impl Canvas {
                 self.rect([25, y + 13, 16, 12], 3, u32::MAX);
                 self.rect([26, y + 14, 14, 10], 2, colors[i]);
                 self.rect([28, y + 20, 10, 3], 1, u32::MAX);
+            } else if i == AI {
+                crate::bar::usage_logo(
+                    self.g,
+                    "M3 17A10 10 0 1 1 21 17L19.6 16.2A8.4 8.4 0 1 0 4.4 16.2Z M10 14L17 7L13 15A1.8 1.8 0 1 1 10 14Z",
+                    25, y+11, 16, u32::MAX,
+                );
             } else {
                 let icon = [
-                    "\u{e713}", "\u{e790}", "", "\u{e8a9}", "\u{e740}", "\u{e7c4}", "\u{e80a}",
+                    "\u{e713}", "\u{e790}", "", "\u{e8a9}", "", "\u{e740}", "\u{e7c4}", "\u{e80a}",
                 ][i];
                 self.text(icon, [20, y + 6, 26, 26], 3, true, u32::MAX);
             }
@@ -570,11 +579,11 @@ fn native_controls_follow_page_selection() {
         render(820, 480, 1., false);
         assert_eq!(PAGE.get(), 2);
         assert_eq!(SendMessageW(tab, BM_GETCHECK, 0, 0), 1);
-        let slider = GetDlgItem(h, 8);
+        let slider = GetDlgItem(h, 9);
         assert_eq!(SendMessageW(slider, TBM_GETRANGEMIN, 0, 0), 24);
         assert_eq!(SendMessageW(slider, TBM_GETRANGEMAX, 0, 0), 96);
-        assert_eq!(IsWindowEnabled(GetDlgItem(h, 13)), 0);
-        let edit = GetDlgItem(h, 9);
+        assert_eq!(IsWindowEnabled(GetDlgItem(h, 14)), 0);
+        let edit = GetDlgItem(h, 10);
         SendMessageW(edit, WM_SETFOCUS, 0, 0);
         SendMessageW(edit, WM_KEYDOWN, b'6' as usize, 0);
         render(820, 480, 1., false);
@@ -589,7 +598,7 @@ fn native_controls_follow_page_selection() {
         assert!(EDIT.with_borrow(Option::is_none));
         SendMessageW(GetDlgItem(h, 1), BM_CLICK, 0, 0);
         assert_eq!(PAGE.get(), 0);
-        assert!(GetDlgItem(h, 8).is_null());
+        assert!(GetDlgItem(h, 9).is_null());
         stop();
         assert_eq!(IsWindow(tab), 0);
     }

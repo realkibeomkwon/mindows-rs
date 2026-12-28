@@ -20,13 +20,16 @@ use windows_sys::{
         },
     },
 };
+mod ai;
 mod controls;
 mod paint;
-const TABS: [&str; 7] = [
+const AI: usize = 4;
+const TABS: [&str; 8] = [
     "일반",
     "외관",
     "Dock",
     "트레이 아이콘",
+    "AI 사용량",
     "핫 코너",
     "가상 데스크탑",
     "윈도우",
@@ -186,7 +189,7 @@ fn glyphs(mask: u32) -> String {
         .join("+")
 }
 fn shortcut_list() -> &'static str {
-    if PAGE.get() == 5 {
+    if PAGE.get() == 6 {
         "DesktopShortcuts"
     } else {
         "WindowShortcuts"
@@ -256,8 +259,9 @@ fn finish() {
 fn row_count() -> usize {
     match PAGE.get() {
         3 => TRAY.with_borrow(|a| a.len() + 1),
-        4 => 4,
-        5 | 6 => 9,
+        AI => ai::count(),
+        5 => 4,
+        6 | 7 => 9,
         i => ROWS[i].len(),
     }
 }
@@ -266,7 +270,8 @@ fn row_y(i: usize) -> i32 {
     match PAGE.get() {
         2 => y + 47 * i as i32 + if i > 0 { 13 } else { 0 } + if i >= 2 { 19 } else { 0 },
         3 if i > 0 => y + 19 + 47 * i as i32,
-        4 => y + 14 + 64 * (i / 2) as i32,
+        AI => ai::row(i).y - SCROLL.get(),
+        5 => y + 14 + 64 * (i / 2) as i32,
         _ => y + 47 * i as i32,
     }
 }
@@ -298,9 +303,10 @@ unsafe fn size(h: HWND) -> (i32, i32) {
 unsafe fn scroll(h: HWND, offset: i32) {
     let (_, height) = size(h);
     let max = match PAGE.get() {
-        4 => 210,
-        5 => 550,
-        6 => 610,
+        AI => ai::height(),
+        5 => 210,
+        6 => 550,
+        7 => 610,
         _ => row_y(row_count() - 1) + SCROLL.get() + 74,
     };
     let pos = offset.clamp(0, (max - height).max(0));
@@ -319,7 +325,13 @@ unsafe fn scroll(h: HWND, offset: i32) {
 unsafe fn select(h: HWND, i: usize) {
     finish();
     controls::clear_rows(h);
+    if PAGE.get() == AI {
+        ai::close(h);
+    }
     PAGE.set(i);
+    if i == AI {
+        ai::open(h);
+    }
     controls::focus(h, -1);
     if i == 3 {
         TRAY.set(shell::tray_items());
@@ -341,11 +353,12 @@ unsafe fn activate(h: HWND, i: usize) {
     }
     controls::focus(h, i as i32);
     match page {
-        5 | 6 => {
+        6 | 7 => {
             RECORD.set(Some(i));
             shell::register_shortcuts(false);
         }
-        4 => {
+        AI => ai::activate(h, i),
+        5 => {
             let [x, y, _, height] = corner_bounds(size(h).0, i);
             let s = scale(h);
             corner_menu(
@@ -455,9 +468,10 @@ unsafe fn keydown(h: HWND, vk: u32) -> bool {
             27 => {
                 DestroyWindow(h);
             }
-            38 | 40 if FOCUS.get() < 0 => {
-                select(h, (PAGE.get() + if vk == 40 { 1 } else { 6 }) % 7)
-            }
+            38 | 40 if FOCUS.get() < 0 => select(
+                h,
+                (PAGE.get() + if vk == 40 { 1 } else { TABS.len() - 1 }) % TABS.len(),
+            ),
             9 | 38 | 40 => {
                 finish();
                 let n = row_count() as i32 + 1;
@@ -522,7 +536,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             let s = scale(h);
             (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT {
                 x: (560. * s) as i32,
-                y: (320. * s) as i32,
+                y: (380. * s) as i32,
             };
         }
         WM_DPICHANGED => {
@@ -552,6 +566,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             }
             backdrop(h);
         }
+        WM_TIMER if PAGE.get() == AI && w == ai::TIMER => ai::update(h),
         WM_SETTINGCHANGE | WM_THEMECHANGED => backdrop(h),
         WM_KILLFOCUS => {
             finish();
@@ -579,7 +594,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         WM_LBUTTONDOWN | WM_MOUSEMOVE => {
             let (x, y) = point(h, l);
             let width = size(h).0;
-            let tab = if (12..208).contains(&x) && (16..296).contains(&y) {
+            let tab = if (12..208).contains(&x) && (16..16 + 40 * TABS.len() as i32).contains(&y) {
                 (y - 16) / 40
             } else {
                 -1
@@ -607,7 +622,8 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                     for i in 0..row_count() {
                         let dy = y - row_y(i);
                         let hit = match page {
-                            4 => {
+                            AI => ai::row(i).hit(x, y, width),
+                            5 => {
                                 let [left, _, w, height] = corner_bounds(width, i);
                                 (0..height).contains(&dy) && (left..left + w).contains(&x)
                             }
@@ -617,7 +633,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                                         || ((width - 332).max(304)..width - 96).contains(&x))
                             }
                             3 if i == 0 => (10..36).contains(&dy) && x >= width - 86,
-                            5 | 6 => (8..38).contains(&dy) && x >= width - 162,
+                            6 | 7 => (8..38).contains(&dy) && x >= width - 162,
                             _ => (12..34).contains(&dy) && x >= width - 80,
                         };
                         if hit {
@@ -650,6 +666,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         }
         WM_DESTROY => {
             finish();
+            if PAGE.get() == AI {
+                ai::close(h);
+            }
             HWND_SETTINGS.set(null_mut());
             TRAY.take();
         }

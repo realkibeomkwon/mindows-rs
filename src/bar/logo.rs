@@ -333,31 +333,46 @@ unsafe fn path_data(mut s: &str, path: *mut GpPath) -> Option<()> {
     Some(())
 }
 pub(super) unsafe fn draw(dc: HDC, data: &str, x: i32, y: i32, n: i32, c: u32) -> bool {
+    let g = graphics(dc);
+    if g.is_null() {
+        return false;
+    }
+    let drawn = usage_logo(g, data, x, y, n, argb(c));
+    GdipDeleteGraphics(g);
+    drawn
+}
+pub(crate) unsafe fn usage_logo(
+    g: *mut GpGraphics,
+    data: &str,
+    x: i32,
+    y: i32,
+    n: i32,
+    color: u32,
+) -> bool {
     let mut path = null_mut();
     if GdipCreatePath(FillModeAlternate, &mut path) != 0 {
         return false;
     }
     let mut r = RectF::default();
-    let valid = path_data(data, path).is_some()
+    let mut valid = path_data(data, path).is_some()
         && GdipGetPathWorldBounds(path, &mut r, null_mut(), null_mut()) == 0
         && r.Width > 0.
         && r.Height > 0.;
     if valid {
-        let g = graphics(dc);
-        if !g.is_null() {
-            let mut brush = null_mut();
-            GdipCreateSolidFill(argb(c), &mut brush);
-            let scale = n as f32 / r.Width.max(r.Height);
-            GdipTranslateWorldTransform(
-                g,
-                x as f32 + (n as f32 - scale * r.Width) * 0.5 - r.X * scale,
-                y as f32 + (n as f32 - scale * r.Height) * 0.5 - r.Y * scale,
-                MatrixOrderPrepend,
-            );
-            GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
-            GdipFillPath(g, brush.cast(), path);
+        let mut matrix = null_mut();
+        let mut brush = null_mut();
+        let scale = n as f32 / r.Width.max(r.Height);
+        let dx = x as f32 + (n as f32 - scale * r.Width) * 0.5 - r.X * scale;
+        let dy = y as f32 + (n as f32 - scale * r.Height) * 0.5 - r.Y * scale;
+        valid = GdipCreateMatrix2(scale, 0., 0., scale, dx, dy, &mut matrix) == 0
+            && GdipTransformPath(path, matrix) == 0
+            && GdipCreateSolidFill(color, &mut brush) == 0
+            && GdipFillPath(g, brush.cast(), path) == 0;
+        if !brush.is_null() {
             GdipDeleteBrush(brush.cast());
-            GdipDeleteGraphics(g);
+        }
+        if !matrix.is_null() {
+            GdipDeleteMatrix(matrix);
         }
     }
     GdipDeletePath(path);

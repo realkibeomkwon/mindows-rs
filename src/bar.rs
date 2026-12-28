@@ -5,6 +5,7 @@ mod menu;
 mod ticker;
 use crate::{actions, config, dock, icons::BLUETOOTH, shell, system};
 pub(crate) use draw::shadow;
+pub(crate) use logo::usage_logo;
 use std::{
     cell::{Cell, RefCell},
     ptr::{null, null_mut},
