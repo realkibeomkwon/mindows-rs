@@ -1,0 +1,767 @@
+mod battery;
+mod draw;
+mod logo;
+mod menu;
+mod ticker;
+use crate::{actions, config, dock, shell, system};
+pub(crate) use draw::shadow;
+use std::{
+    cell::{Cell, RefCell},
+    ptr::{null, null_mut},
+    time::Instant,
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{LibraryLoader::GetModuleHandleW, Power::*, SystemInformation::GetLocalTime},
+        UI::{
+            Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
+            Controls::WM_MOUSELEAVE,
+            HiDpi::*,
+            Input::{Ime::ImmGetDefaultIMEWnd, KeyboardAndMouse::*},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
+    },
+};
+const VOLUME: &str = "7820ae73-23e3-4229-82c1-e41cb67d5b9c";
+const CALLBACK: u32 = WM_APP + 490;
+const FOREGROUND: u32 = WM_APP + 491;
+const CLASS: *const u16 = w!("MindowsRsMenuBar");
+#[derive(Debug, Clone, PartialEq)]
+enum Item {
+    Logo,
+    App,
+    Window,
+    Clock,
+    Control,
+    Battery,
+    Network,
+    Ime,
+    Tray(String),
+    Usage(String),
+    Overflow,
+    Ticker,
+    Space,
+}
+impl Item {
+    fn drag(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Tray(s) => Some(("TrayOrder", s)),
+            Self::Usage(s) => Some(("UsageOrder", s)),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, PartialEq)]
+struct Hit {
+    left: i32,
+    right: i32,
+    item: Item,
+}
+struct Bar {
+    h: HWND,
+    monitor: HMONITOR,
+    hits: Vec<Hit>,
+    overflow: Vec<String>,
+    hover: Item,
+    reserve: bool,
+    cache: Option<draw::Cache>,
+}
+#[derive(Clone, Copy)]
+struct TrayMenu {
+    pid: u32,
+    started: Instant,
+    signal: Option<(HWND, POINT)>,
+}
+thread_local! {
+    static BARS:RefCell<Vec<Bar>>=const{RefCell::new(Vec::new())};
+    static FG:Cell<HWND>=const{Cell::new(null_mut())};
+    static HOOK:Cell<HWINEVENTHOOK>=const{Cell::new(null_mut())};
+    static PRIMARY:Cell<HWND>=const{Cell::new(null_mut())};
+    static MENU_OWNER:Cell<Option<TrayMenu>>=const{Cell::new(None)};
+    static NAME:RefCell<String>=RefCell::new("Mindows".to_owned());
+    static IME:Cell<&'static str>=const{Cell::new("")};
+    static DRAG:RefCell<Option<Item>>=const{RefCell::new(None)};
+    static TIP:RefCell<Option<(HWND,Vec<u16>)>>=const{RefCell::new(None)};
+    static VOLUME_X:Cell<Option<(i32,Instant)>>=const{Cell::new(None)};
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+unsafe fn bounds(h: HWND) -> RECT {
+    let mut rect = RECT::default();
+    GetWindowRect(h, &mut rect);
+    rect
+}
+unsafe fn scale(h: HWND, n: i32) -> i32 {
+    (GetDpiForWindow(h) as i32 * n + 48) / 96
+}
+unsafe fn appbar(h: HWND) -> APPBARDATA {
+    APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as _,
+        hWnd: h,
+        uCallbackMessage: CALLBACK,
+        uEdge: ABE_TOP,
+        ..Default::default()
+    }
+}
+unsafe fn position(h: HWND) {
+    let Some((mon, reserve)) = BARS.with_borrow(|b| {
+        b.iter()
+            .find(|bar| bar.h == h)
+            .map(|bar| (bar.monitor, bar.reserve))
+    }) else {
+        return;
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as _,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(mon, &mut info) == 0 {
+        return;
+    }
+    let mut data = appbar(h);
+    data.rc = info.rcMonitor;
+    let height = scale(h, 28);
+    data.rc.bottom = data.rc.top + height;
+    if reserve {
+        SHAppBarMessage(ABM_QUERYPOS, &mut data);
+        data.rc.bottom = data.rc.top + height;
+        SHAppBarMessage(ABM_SETPOS, &mut data);
+    }
+    let r = data.rc;
+    SetWindowPos(
+        h,
+        HWND_TOPMOST,
+        r.left,
+        r.top,
+        r.right - r.left,
+        height,
+        SWP_NOACTIVATE,
+    );
+}
+unsafe extern "system" fn create(mon: HMONITOR, _: HDC, r: *mut RECT, reserve: LPARAM) -> i32 {
+    let h = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        CLASS,
+        w!("Mindows Menu Bar"),
+        WS_POPUP,
+        (*r).left,
+        (*r).top,
+        10,
+        10,
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if h.is_null() {
+        return 0;
+    }
+    ChangeWindowMessageFilterEx(h, CALLBACK, MSGFLT_ALLOW, null_mut());
+    let reserve = reserve != 0 && SHAppBarMessage(ABM_NEW, &mut appbar(h)) != 0;
+    BARS.with_borrow_mut(|b| {
+        b.push(Bar {
+            h,
+            monitor: mon,
+            hits: vec![],
+            overflow: vec![],
+            hover: Item::Space,
+            reserve,
+            cache: None,
+        })
+    });
+    position(h);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    1
+}
+unsafe extern "system" fn foreground(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    if object == 0 && !PRIMARY.get().is_null() {
+        PostMessageW(PRIMARY.get(), FOREGROUND, 0, 0);
+    }
+}
+pub unsafe fn start() -> bool {
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        style: CS_DBLCLKS,
+        lpszClassName: CLASS,
+        hInstance: GetModuleHandleW(null()),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        ..Default::default()
+    });
+    if EnumDisplayMonitors(null_mut(), null(), Some(create), 1) == 0 {
+        stop();
+        return false;
+    }
+    let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+    let Some(h) = BARS.with_borrow(|b| {
+        b.iter()
+            .find(|v| v.monitor == primary)
+            .or_else(|| b.first())
+            .map(|v| v.h)
+    }) else {
+        return false;
+    };
+    PRIMARY.set(h);
+    HOOK.set(SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        null_mut(),
+        Some(foreground),
+        0,
+        0,
+        WINEVENT_SKIPOWNPROCESS,
+    ));
+    SetTimer(h, 1, 200, None);
+    refresh();
+    true
+}
+pub unsafe fn stop() {
+    PRIMARY.take();
+    let hook = HOOK.take();
+    if !hook.is_null() {
+        UnhookWinEvent(hook);
+    }
+    close_tip();
+    ticker::enable(false);
+    for b in BARS.take() {
+        if b.reserve {
+            SHAppBarMessage(ABM_REMOVE, &mut appbar(b.h));
+        }
+        DestroyWindow(b.h);
+    }
+    UnregisterClassW(CLASS, GetModuleHandleW(null()));
+}
+pub unsafe fn refresh() {
+    let fg = GetForegroundWindow();
+    if !fg.is_null() && fg != FG.get() && dock::is_app(fg) {
+        FG.set(fg);
+        NAME.replace(dock::app_name(fg));
+    }
+    ticker::enable(config::get()["ShowBtcTicker"].as_bool().unwrap_or(true));
+    for h in BARS.with_borrow(|bars| bars.iter().map(|b| b.h).collect::<Vec<_>>()) {
+        draw::render(h)
+    }
+}
+unsafe fn update_ime() {
+    thread_local! {static LAST:Cell<Option<(HWND,u32)>>=const{Cell::new(None)};}
+    let fg = GetForegroundWindow();
+    let mut input = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as _,
+        dwTime: 0,
+    };
+    // The IME can publish its new mode after the key event.
+    if GetLastInputInfo(&mut input) != 0
+        && LAST.get() == Some((fg, input.dwTime))
+        && windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(input.dwTime)
+            > 1000
+    {
+        return;
+    }
+    let label =
+        if GetKeyboardLayout(GetWindowThreadProcessId(fg, null_mut())) as usize & 0xffff == 0x412 {
+            let mut result = 0;
+            let ime = ImmGetDefaultIMEWnd(fg);
+            if !ime.is_null()
+                && SendMessageTimeoutW(ime, WM_IME_CONTROL, 1, 0, SMTO_ABORTIFHUNG, 20, &mut result)
+                    == 0
+            {
+                return;
+            }
+            if result & 1 != 0 {
+                "한"
+            } else {
+                "A"
+            }
+        } else {
+            ""
+        };
+    LAST.set(Some((fg, input.dwTime)));
+    if IME.replace(label) != label {
+        refresh()
+    }
+}
+fn move_before(
+    mut order: Vec<String>,
+    shown: &[String],
+    id: &str,
+    next: Option<&str>,
+    usage: bool,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for s in shown {
+        if let Some(o) = order.iter_mut().find(|v| {
+            if usage {
+                *v == s
+            } else {
+                config::pinned_as(s, v)
+            }
+        }) {
+            o.clone_from(s)
+        } else {
+            missing.push(s.clone())
+        }
+    }
+    if usage {
+        order.extend(missing)
+    } else {
+        missing.extend(order);
+        order = missing
+    }
+    order.retain(|s| !s.eq_ignore_ascii_case(id));
+    let at = next
+        .and_then(|n| order.iter().position(|s| s.eq_ignore_ascii_case(n)))
+        .unwrap_or(order.len());
+    order.insert(at, id.to_owned());
+    order
+}
+fn list(c: &serde_json::Value, k: &str) -> Vec<String> {
+    c[k].as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().map(str::to_owned))
+        .collect()
+}
+fn reorder(h: HWND, from: Item, x: i32) {
+    let Some((key, id)) = from.drag() else { return };
+    let usage = key == "UsageOrder";
+    let mut shown = vec![];
+    let mut next = None;
+    BARS.with_borrow(|b| {
+        let Some(bar) = b.iter().find(|b| b.h == h) else {
+            return;
+        };
+        if !usage {
+            shown.clone_from(&bar.overflow);
+            if bar
+                .hits
+                .iter()
+                .any(|e| e.item == Item::Overflow && x >= e.left && x < e.right)
+            {
+                next = bar.overflow.first().cloned();
+            }
+        }
+        for hit in &bar.hits {
+            if let Some((k, s)) = hit.item.drag() {
+                if k != key {
+                    continue;
+                }
+                if x < (hit.left + hit.right) / 2 && id != s && next.is_none() {
+                    next = Some(s.to_owned())
+                }
+                shown.push(s.to_owned());
+            }
+        }
+    });
+    if !shown.iter().any(|s| s == id) {
+        return;
+    }
+    let order = move_before(
+        list(&config::get(), key),
+        &shown,
+        id,
+        next.as_deref(),
+        usage,
+    );
+    config::set(key, serde_json::json!(order));
+}
+unsafe fn close_tip() {
+    if let Some((tip, _text)) = TIP.take() {
+        DestroyWindow(tip);
+    }
+}
+unsafe fn tooltip(h: HWND) {
+    use windows_sys::Win32::UI::Controls::*;
+    let Some(item) =
+        BARS.with_borrow(|bars| bars.iter().find(|b| b.h == h).map(|b| b.hover.clone()))
+    else {
+        return;
+    };
+    let mut p = POINT::default();
+    GetCursorPos(&mut p);
+    if WindowFromPoint(p) != h {
+        return;
+    }
+    let text = crate::with_tray(|icons, users| match item {
+        Item::Control => Some("빠른 설정".to_owned()),
+        Item::Overflow => Some("더 보기".to_owned()),
+        Item::Usage(id) => users.iter().find(|u| u.id == id).map(|u| u.tip.clone()),
+        Item::Tray(id) => icons.iter().find(|i| i.key() == id).and_then(|i| {
+            if i.own_tooltip() {
+                i.click(NIN_POPUPOPEN, p);
+                None
+            } else {
+                Some(i.tip.clone())
+            }
+        }),
+        _ => None,
+    });
+    let Some(s) = text.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let mut buffer = wide(&s);
+    let tip = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        TOOLTIPS_CLASSW,
+        null(),
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        0,
+        0,
+        0,
+        0,
+        h,
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if tip.is_null() {
+        return;
+    }
+    let info = TTTOOLINFOW {
+        cbSize: size_of::<TTTOOLINFOW>() as _,
+        hwnd: h,
+        uId: 1,
+        uFlags: TTF_TRACK | TTF_TRANSPARENT,
+        lpszText: buffer.as_mut_ptr(),
+        ..Default::default()
+    };
+    let param = (&info as *const TTTOOLINFOW) as isize;
+    SendMessageW(tip, TTM_ADDTOOLW, 0, param);
+    SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, scale(h, 420) as isize);
+    let position = ((bounds(h).bottom + scale(h, 4)) << 16) | (p.x & 65535);
+    SendMessageW(tip, TTM_TRACKPOSITION, 0, position as isize);
+    SendMessageW(tip, TTM_TRACKACTIVATE, 1, param);
+    TIP.replace(Some((tip, buffer)));
+}
+unsafe fn tray_click(id: &str, msg: u32, p: POINT) {
+    if id == VOLUME {
+        if msg == WM_LBUTTONDOWN {
+            VOLUME_X.set(Some((p.x, Instant::now())));
+            actions::keys(MOD_WIN | MOD_CONTROL, b'V' as u16)
+        } else if msg == WM_RBUTTONUP {
+            system::click(1, msg, p)
+        }
+    } else {
+        crate::with_tray(|icons, _| {
+            if let Some(i) = icons.iter().find(|i| i.key() == id) {
+                if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP) && !PRIMARY.get().is_null() {
+                    let signal = msg == WM_RBUTTONUP
+                        && std::path::Path::new(i.path())
+                            .file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("Signal.exe"));
+                    MENU_OWNER.set(Some(TrayMenu {
+                        pid: crate::shell_pid(i.owner),
+                        started: Instant::now(),
+                        signal: signal.then(|| (GetForegroundWindow(), p)),
+                    }));
+                    SetTimer(PRIMARY.get(), 5, 10, None);
+                }
+                if msg == WM_MOUSELEAVE {
+                    if i.own_tooltip() {
+                        i.click(NIN_POPUPCLOSE, p)
+                    }
+                } else {
+                    i.click(msg, p)
+                }
+            }
+        });
+    }
+}
+fn signal_popup(style: u32, r: RECT, bar: RECT, click: POINT) -> bool {
+    style & (WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE) == WS_POPUP
+        && r.right - r.left < bar.right - bar.left
+        && (r.left..r.right).contains(&click.x)
+        && (r.top..r.bottom).contains(&click.y)
+}
+unsafe fn tray_menu(h: HWND) {
+    if let Some(request) = MENU_OWNER
+        .get()
+        .filter(|m| m.started.elapsed().as_millis() < 500)
+    {
+        let mut menu = FindWindowW(w!("#32768"), null());
+        if crate::shell_pid(menu) != request.pid || IsWindowVisible(menu) == 0 {
+            // Signal uses an Electron popup. Never reposition its main window.
+            let Some((previous, click)) = request.signal else {
+                return;
+            };
+            menu = GetForegroundWindow();
+            if menu == previous
+                || crate::shell_pid(menu) != request.pid
+                || IsWindowVisible(menu) == 0
+            {
+                return;
+            }
+            let mut class = [0; 32];
+            let n = GetClassNameW(menu, class.as_mut_ptr(), class.len() as i32);
+            if !class[..n as usize]
+                .iter()
+                .copied()
+                .eq("Chrome_WidgetWin_1".encode_utf16())
+                || !signal_popup(
+                    GetWindowLongW(menu, GWL_STYLE) as u32,
+                    bounds(menu),
+                    bounds(h),
+                    click,
+                )
+            {
+                return;
+            }
+        }
+        if request.pid == 0 {
+            return;
+        }
+        let r = bounds(menu);
+        let bar = bounds(h);
+        if r.top < bar.bottom && r.bottom > bar.top && r.left < bar.right && r.right > bar.left {
+            SetWindowPos(
+                menu,
+                null_mut(),
+                r.left,
+                bar.bottom,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    KillTimer(h, 5);
+    MENU_OWNER.take();
+}
+unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
+    // Mouse messages can wait in the queue while the pointer moves to another icon.
+    let mut p = POINT {
+        x: lp as i16 as i32,
+        y: (lp >> 16) as i16 as i32,
+    };
+    if msg == WM_MOUSELEAVE {
+        GetCursorPos(&mut p);
+    } else if msg != WM_MOUSEWHEEL && ClientToScreen(h, &mut p) == 0 {
+        return;
+    }
+    let rect = bounds(h);
+    let x = p.x - rect.left;
+    let hit = BARS
+        .with_borrow(|b| {
+            b.iter()
+                .find(|b| b.h == h)?
+                .hits
+                .iter()
+                .find(|e| e.left <= x && e.right > x)
+                .cloned()
+        })
+        .unwrap_or(Hit {
+            left: x,
+            right: x,
+            item: Item::Space,
+        });
+    let mut anchor = POINT {
+        x: rect.left + (hit.left + hit.right) / 2,
+        y: rect.bottom,
+    };
+    if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE {
+        if DRAG.with_borrow(Option::is_some) {
+            return;
+        }
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+            dwFlags: TME_LEAVE,
+            hwndTrack: h,
+            dwHoverTime: 0,
+        };
+        if msg == WM_MOUSEMOVE {
+            TrackMouseEvent(&mut track);
+        }
+        let item = if msg == WM_MOUSELEAVE {
+            Item::Space
+        } else {
+            hit.item
+        };
+        let prev = BARS.with_borrow_mut(|bars| {
+            bars.iter_mut()
+                .find(|b| b.h == h)
+                .map(|b| std::mem::replace(&mut b.hover, item.clone()))
+        });
+        if prev.as_ref() != Some(&item) {
+            KillTimer(h, 4);
+            close_tip();
+            if matches!(
+                item,
+                Item::Control | Item::Usage(_) | Item::Tray(_) | Item::Overflow
+            ) {
+                SetTimer(h, 4, 500, None);
+            }
+            if let Some(Item::Tray(id)) = prev {
+                tray_click(&id, WM_MOUSELEAVE, p)
+            }
+            draw::render(h);
+        }
+        if let Item::Tray(id) = item {
+            tray_click(&id, msg, p)
+        }
+        return;
+    }
+    KillTimer(h, 4);
+    close_tip();
+    if msg == WM_LBUTTONDOWN && hit.item.drag().is_some() && GetAsyncKeyState(VK_CONTROL as i32) < 0
+    {
+        SetCapture(h);
+        DRAG.replace(Some(hit.item));
+        return;
+    }
+    if msg == WM_LBUTTONUP {
+        if let Some(from) = DRAG.take() {
+            ReleaseCapture();
+            reorder(h, from, x);
+            refresh();
+            return;
+        }
+    }
+    if msg == WM_MOUSEWHEEL {
+        if matches!(hit.item,Item::Tray(id) if id==VOLUME) {
+            system::wheel((wp >> 16) as i16);
+            system::refresh();
+            refresh()
+        }
+        return;
+    }
+    if let Item::Tray(id) = &hit.item {
+        tray_click(id, msg, if id == VOLUME { anchor } else { p });
+        return;
+    }
+    if !matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP) {
+        return;
+    }
+    if msg == WM_LBUTTONUP {
+        match &hit.item {
+            Item::Clock => return actions::keys(MOD_WIN, b'N' as u16),
+            Item::Control => {
+                VOLUME_X.set(None);
+                return actions::keys(MOD_WIN, b'A' as u16);
+            }
+            Item::Ime => return actions::keys(0, VK_HANGUL),
+            Item::Battery if battery::open(h, anchor) => return,
+            Item::Network => return system::click(0, msg, p),
+            Item::Usage(id) => {
+                crate::with_tray(|_, u| {
+                    if let Some(item) = u.iter().find(|v| &v.id == id) {
+                        item.click(anchor)
+                    }
+                });
+                return;
+            }
+            _ => {}
+        }
+    }
+    if !matches!(hit.item, Item::Battery) {
+        anchor.x = rect.left
+            + hit.left
+            + if hit.item == Item::Logo {
+                scale(h, 9)
+            } else {
+                0
+            }
+    }
+    menu::show(h, hit.item, anchor, msg == WM_RBUTTONUP)
+}
+unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    if crate::popup::handle(h, m, wp, lp) {
+        return 1;
+    }
+    match m {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+        WM_TIMER if wp == 1 => {
+            update_ime();
+            draw::flyout(h)
+        }
+        FOREGROUND => {
+            update_ime();
+            draw::flyout(h);
+            if FG.get() != GetForegroundWindow() {
+                refresh()
+            }
+        }
+        WM_TIMER if wp == 5 => tray_menu(h),
+        WM_TIMER if wp == 4 => {
+            KillTimer(h, 4);
+            tooltip(h)
+        }
+        WM_TIMER if wp == 3 => {
+            KillTimer(h, 3);
+            position(h);
+            draw::render(h)
+        }
+        CALLBACK if wp == ABN_POSCHANGED as usize => {
+            SetTimer(h, 3, 100, None);
+        }
+        CALLBACK if wp == ABN_FULLSCREENAPP as usize => {
+            SetWindowPos(
+                h,
+                if lp != 0 { HWND_BOTTOM } else { HWND_TOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+        WM_DPICHANGED => {
+            SetTimer(h, 3, 100, None);
+        }
+        WM_CAPTURECHANGED => {
+            DRAG.take();
+        }
+        WM_MOUSEMOVE..=WM_MOUSEWHEEL | WM_MOUSELEAVE => dispatch(h, m, wp, lp),
+        WM_CLOSE => shell::quit(),
+        _ => return DefWindowProcW(h, m, wp, lp),
+    }
+    0
+}
+#[test]
+fn signal_popup_excludes_main_window_and_unrelated_clicks() {
+    let bar = RECT {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 63,
+    };
+    let menu = RECT {
+        left: 2626,
+        top: 2,
+        right: 2879,
+        bottom: 291,
+    };
+    let p = POINT { x: 2681, y: 31 };
+    let style = 0x96000000;
+    assert!(signal_popup(style, menu, bar, p));
+    assert!(!signal_popup(style | WS_THICKFRAME, menu, bar, p));
+    assert!(!signal_popup(
+        style,
+        RECT {
+            bottom: 2400,
+            ..bar
+        },
+        bar,
+        p
+    ));
+    assert!(!signal_popup(style, menu, bar, POINT { x: 100, ..p }));
+}
+#[test]
+fn preserves_hidden_while_dragging() {
+    let saved = ["c", "gone", "a"].map(str::to_owned);
+    let shown = ["c", "b", "a"].map(str::to_owned);
+    assert_eq!(
+        move_before(saved.to_vec(), &shown, "b", Some("c"), true),
+        ["b", "c", "gone", "a"]
+    );
+}
