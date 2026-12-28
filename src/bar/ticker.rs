@@ -52,17 +52,20 @@ fn parse(data: &[u8]) -> Option<(String, u32)> {
     };
     let close = field("c")?;
     let change = ((close / field("o")? - 1.) * 10000.).round() / 100.;
-    let mut price = format!("{close:.2}");
-    for i in (1..price.len().saturating_sub(5)).rev().step_by(3) {
-        price.insert(i, ',')
-    }
+    let arrow = if change > 0. {
+        "↑"
+    } else if change < 0. {
+        "↓"
+    } else {
+        ""
+    };
     let delta = if change == 0. {
         "0.00".to_owned()
     } else {
         format!("{change:+.2}")
     };
     Some((
-        format!("{price} {delta}%"),
+        format!("{close:.2} {delta}%{arrow}"),
         if change > 0. {
             0x32cd32
         } else if change < 0. {
@@ -142,8 +145,11 @@ unsafe fn stream(generation: usize) -> Option<()> {
 fn mini_ticker() {
     assert_eq!(
         parse(br#"{"c":"110000","o":"100000"}"#).unwrap().0,
-        "110,000.00 +10.00%"
+        "110000.00 +10.00%↑"
     );
-    assert_eq!(parse(br#"{"c":"95","o":"100"}"#).unwrap().0, "95.00 -5.00%");
+    assert_eq!(
+        parse(br#"{"c":"95","o":"100"}"#).unwrap().0,
+        "95.00 -5.00%↓"
+    );
     assert!(parse(br#"{"c":"1","o":"0"}"#).is_none());
 }

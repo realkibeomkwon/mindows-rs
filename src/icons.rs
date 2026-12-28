@@ -7,6 +7,8 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
+pub(crate) const BLUETOOTH: &str = "6da68f06-00f1-4e6e-8158-7f1ffd4f9db9";
+
 pub struct GdiPlus(usize);
 
 impl GdiPlus {
@@ -153,6 +155,14 @@ pub fn update(icons: &mut Vec<Icon>, r: Request) -> bool {
         i.clear_images();
         i.image = next;
         i.native_size = unsafe { native_size(next) };
+        if let Some(icon) = grok_fallback(i.path(), next, i.native_size) {
+            unsafe {
+                DestroyIcon(next);
+            }
+            i.image = icon;
+            i.native_size = unsafe { native_size(icon) };
+            return true;
+        }
         i.large = match i.native_size {
             16 => crate::signal::upgrade(i.owner, next),
             24 => gemini(i.owner, next),
@@ -209,8 +219,32 @@ pub(crate) fn pixels(icon: HICON, size: i32) -> Option<Vec<u8>> {
     }
 }
 
-fn gemini(owner: HWND, image: HICON) -> Option<HICON> {
+fn grok_fallback(path: &str, image: HICON, size: i32) -> Option<HICON> {
+    let exe = std::path::Path::new(path);
+    if size == 0 || !exe.file_name()?.eq_ignore_ascii_case("Grok Bot.exe") {
+        return None;
+    }
+    // Grok Bot sometimes registers only a faint vertical line (peak alpha 17).
+    if !faded_frame(&pixels(image, size)?) {
+        return None;
+    }
+    extract(exe, 48)
+}
+
+fn faded_frame(data: &[u8]) -> bool {
+    data.chunks_exact(4).all(|pixel| pixel[3] < 32)
+}
+
+fn extract(exe: &std::path::Path, size: i32) -> Option<HICON> {
     use std::os::windows::ffi::OsStrExt;
+    let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut icon = null_mut();
+    let count =
+        unsafe { PrivateExtractIconsW(path.as_ptr(), 0, size, size, &mut icon, null_mut(), 1, 0) };
+    (count == 1 && !icon.is_null()).then_some(icon)
+}
+
+fn gemini(owner: HWND, image: HICON) -> Option<HICON> {
     let exe = owner_path(owner)?;
     if !exe
         .file_name()?
@@ -221,14 +255,8 @@ fn gemini(owner: HWND, image: HICON) -> Option<HICON> {
     {
         return None;
     }
-    let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
-    let extract = |size| unsafe {
-        let mut icon = null_mut();
-        let count = PrivateExtractIconsW(path.as_ptr(), 0, size, size, &mut icon, null_mut(), 1, 0);
-        (count == 1 && !icon.is_null()).then_some(icon)
-    };
     // Preserve any badge or alternate state, even if just one pixel differs.
-    let reference = extract(24)?;
+    let reference = extract(&exe, 24)?;
     let base = pixels(reference, 24);
     unsafe {
         DestroyIcon(reference);
@@ -236,7 +264,7 @@ fn gemini(owner: HWND, image: HICON) -> Option<HICON> {
     if base? != pixels(image, 24)? {
         return None;
     }
-    extract(48)
+    extract(&exe, 48)
 }
 
 unsafe fn native_size(image: HICON) -> i32 {
@@ -379,8 +407,14 @@ impl Icon {
         }
         let button = !matches!(msg, WM_MOUSEMOVE | NIN_POPUPOPEN | NIN_POPUPCLOSE);
         let foreground = button && AllowSetForegroundWindow(pid) != 0;
+        // Explorer registers Bluetooth without NIM_SETVERSION but expects a v4 context menu.
+        let version = if msg == WM_RBUTTONUP && self.guid != 0 && self.key() == BLUETOOTH {
+            NOTIFYICON_VERSION_4
+        } else {
+            self.version
+        };
         let send = |event: u32| {
-            let (wp, lp) = if self.version == NOTIFYICON_VERSION_4 {
+            let (wp, lp) = if version == NOTIFYICON_VERSION_4 {
                 (
                     (p.x as u16 as usize) | ((p.y as u16 as usize) << 16),
                     ((self.id << 16) | event) as isize,
@@ -394,13 +428,13 @@ impl Icon {
                 if std::env::args_os().any(|arg| arg == "--test-ui") {
                     eprintln!(
                         "tray pid={pid} version={} event={event} foreground={foreground} error={error}",
-                        self.version
+                        version
                     );
                 }
             }
         };
         send(msg);
-        if self.version >= 3 {
+        if version >= 3 {
             match msg {
                 WM_LBUTTONUP => send(NIN_SELECT),
                 WM_RBUTTONUP => send(WM_CONTEXTMENU),
@@ -408,6 +442,17 @@ impl Icon {
             }
         }
     }
+}
+
+#[test]
+fn grok_faded_frame_preserves_visible_badges() {
+    let mut data = [0u8; 18 * 18 * 4];
+    for row in data.chunks_exact_mut(18 * 4) {
+        row[8 * 4 + 3] = 17;
+    }
+    assert!(faded_frame(&data));
+    data[..4].copy_from_slice(&[0, 0, 255, 255]);
+    assert!(!faded_frame(&data));
 }
 
 #[test]

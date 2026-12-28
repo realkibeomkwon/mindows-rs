@@ -112,7 +112,7 @@ pub unsafe fn shelf_top(hwnd: HWND) -> i32 {
                     .all
                     .iter()
                     .find(|d| d.monitor == mon)
-                    .map(|d| d.pos.y + d.height - (d.base * 84. / 52.).round() as i32)
+                    .map(|d| d.pos.y + d.height - d.shelf_height().round() as i32)
             })
         })
         .unwrap_or_else(|| GetSystemMetrics(SM_CYSCREEN) - 78)
@@ -207,7 +207,11 @@ impl Docks {
             d.bounds = info.rcMonitor;
             let mut dpi = 96;
             GetDpiForMonitor(d.monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut 96);
-            d.dpi = dpi.max(48) as f32 / 96.;
+            let scale = dpi.max(48) as f32 / 96.;
+            if d.dpi != scale {
+                d.glass = None;
+                d.dpi = scale;
+            }
             let size = cfg["DockIconSize"].as_f64().unwrap_or(48.).clamp(24., 96.) as f32;
             d.base = size * d.dpi;
             d.max = if cfg["DockMagnification"] == true {
@@ -343,11 +347,15 @@ impl Dock {
         let b = self.bounds;
         r.left <= b.left && r.right >= b.right && r.top <= b.top && r.bottom >= b.bottom
     }
+    // The reference has 132 px icons in a 202 px shelf, 10 px above the screen edge.
+    fn shelf_height(&self) -> f32 {
+        self.base * 212. / 132.
+    }
     unsafe fn bar(&mut self, cmd: u32) -> RECT {
         let reserve = if self.auto {
             0
         } else {
-            (self.base * 84. / 52. + 3. * self.dpi).round() as i32
+            (self.shelf_height() + 3. * self.dpi).round() as i32
         };
         let mut data = APPBARDATA {
             cbSize: size_of::<APPBARDATA>() as u32,
@@ -387,7 +395,7 @@ impl Dock {
         // A zero-height AppBar can be assigned to the next monitor or above Explorer's edge.
         let r = if self.auto { self.bounds } else { reserved };
         self.width = r.right - r.left;
-        self.height = (self.base * 32. / 52. + self.max + 36. * self.dpi).ceil() as i32;
+        self.height = (self.shelf_height() - self.base + self.max + 36. * self.dpi).ceil() as i32;
         self.pos = POINT {
             x: r.left,
             y: r.bottom - self.height,
@@ -465,7 +473,7 @@ impl Dock {
             .min(self.width as f32) as i32;
         let pos = POINT {
             x: self.pos.x + (x + n / 2.).round() as i32 - width / 2,
-            y: self.pos.y + (y - self.base * 14. / 52. - 34. * self.dpi).round() as i32,
+            y: self.pos.y + (y - self.base * 35. / 132. - 34. * self.dpi).round() as i32,
         };
         if *TEST_UI && self.tag_index != Some(i) {
             eprintln!(
@@ -560,23 +568,15 @@ impl Dock {
             || self.returning.is_some()
     }
     fn layout(&mut self, slots: &[Slot]) -> [f32; 4] {
-        let unit = self.base / 52.;
-        let total = (12. - 68. * self.collapse) * unit
-            + slots
-                .iter()
-                .map(|s| {
-                    if s.key.is_empty() {
-                        30. * unit
-                    } else {
-                        68. * unit
-                    }
-                })
-                .sum::<f32>();
+        let unit = self.base / 132.;
+        let pitch = |s: &Slot| if s.key.is_empty() { 80. } else { 170. };
+        let total = (30. - 170. * self.collapse + slots.iter().map(pitch).sum::<f32>()) * unit;
         let mut left = (self.width as f32 - total) / 2.;
-        let mut x = left + 6. * unit;
+        let mut x = left + 15. * unit;
         let mut extra = 0.;
         let mut shift = 0.;
-        let top = self.height as f32 - 84. * unit + self.slide * (84. * unit + 2. * self.dpi);
+        let top = self.height as f32 - self.shelf_height()
+            + self.slide * (self.shelf_height() + 2. * self.dpi);
         self.boxes.clear();
         for (i, s) in slots.iter().enumerate() {
             let sep = s.key.is_empty();
@@ -585,7 +585,7 @@ impl Dock {
             } else {
                 1.
             };
-            let w = if sep { 30. * unit } else { 68. * unit * scale };
+            let w = pitch(s) * unit * scale;
             let mut grow = 0.;
             if let Some(a) = self.anchor.filter(|_| !sep && w > 0.) {
                 let d = ((a - x - w / 2.).abs() / (self.base * 3.3)).min(1.);
@@ -599,7 +599,7 @@ impl Dock {
             let size = if sep { 0. } else { self.base * scale + grow };
             self.boxes.push([
                 x + extra + w / 2. + grow / 2. - size / 2.,
-                top + 66. * unit - size,
+                top + 167. * unit - size,
                 size,
             ]);
             x += w;
@@ -614,7 +614,7 @@ impl Dock {
             top - self.max + self.base - 4. * self.dpi,
             total + extra,
         ];
-        [left, top, total + extra, 80. * unit]
+        [left, top, total + extra, 202. * unit]
     }
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
         self.boxes
@@ -640,17 +640,18 @@ impl Dock {
             return;
         }
         let [l, t, w, h] = self.layout(slots);
-        let u = self.base / 52.;
+        let u = self.base / 132.;
+        let radius = 58. * u;
         let dpi = self.dpi;
         if !self.transparent {
             self.glass = None;
         } else {
             if self.glass.is_none() {
-                self.glass = glass::Glass::new();
+                self.glass = glass::Glass::new(dpi);
                 self.transparent = self.glass.is_some();
             }
             if let Some(v) = &mut self.glass {
-                v.sync(self.hwnd, self.pos, [l, t, w, h], 24. * u);
+                v.sync(self.hwnd, self.pos, [l, t, w, h], radius);
             }
         }
         draw::layer(self.hwnd, self.pos, self.width, self.height, |g| {
@@ -669,36 +670,52 @@ impl Dock {
                 shape(g, [x, y, z, self.height as f32 - y], 0., 0x01000000, None);
             }
             let (bg, fg, line, shine, edge) = if self.light {
-                (0x26ffffff, 0xff1c1c1c, 0x22000000, 0x4dffffff, 0x14000000)
+                (0x22ffffff, 0xf5000922, 0x85001934, 0x9bedfaff, 0x44001324)
             } else {
-                (0x26282828, 0xfff0f0f0, 0xff3d4040, 0x21ffffff, 0x14ffffff)
+                (0x39090c12, 0xf5e0f6ff, 0x8af3fbff, 0x56b5e5ff, 0x50000f1f)
             };
+            let rim = (2. * u).max(1.);
+            let tint = match (self.transparent, self.light) {
+                (true, _) => bg,
+                (false, true) => 0xffe5e7ea,
+                (false, false) => 0xff292b30,
+            };
+            shape(g, [l, t, w, h], radius, tint, None);
+            // Soft reflection under the narrow highlight along both horizontal edges.
+            let glow = if self.light { 0x16d7f5ff } else { 0x0db5deff };
+            let contrast = if self.light { 0x45ffffff } else { 0x50000000 };
+            let inset = 6. * u;
             shape(
                 g,
-                [l - dpi / 2., t - dpi / 2., w + dpi, h + dpi],
-                24. * u + dpi,
+                [l + inset, t + inset, w - 2. * inset, h - 2. * inset],
+                radius - inset,
                 0,
-                Some((&[0, 0, 0x40000000, 0, 0], &[0., 0.2, 0.5, 0.8, 1.], dpi)),
-            );
-            // WPF Border paints the tint inside the rim, without tinting the rim itself.
-            shape(
-                g,
-                [l + dpi, t + dpi, w - 2. * dpi, h - 2. * dpi],
-                24. * u - dpi / 2.,
-                bg,
-                None,
+                Some((&[glow, 0, 0, glow], &[0., 0.06, 0.94, 1.], inset * 2.)),
             );
             shape(
                 g,
-                [l + dpi / 2., t + dpi / 2., w - dpi, h - dpi],
-                24. * u,
+                [l + rim / 2., t + rim / 2., w - rim, h - rim],
+                radius - rim / 2.,
                 0,
-                Some((&[shine, edge, edge, shine], &[0., 0.3, 0.7, 1.], dpi)),
+                Some((&[shine, edge, edge, shine], &[0., 0.24, 0.76, 1.], rim)),
             );
             for (i, (s, &[x, y, n])) in slots.iter().zip(&self.boxes).enumerate() {
                 let x = x + self.shifts.get(i).copied().unwrap_or_default();
                 if s.key.is_empty() {
-                    shape(g, [x, t + 10. * u, dpi, 60. * u], 0., line, None);
+                    shape(
+                        g,
+                        [x - rim / 2., t + 26. * u, rim * 1.5, 150. * u],
+                        0.,
+                        contrast,
+                        None,
+                    );
+                    shape(
+                        g,
+                        [x - rim / 2., t + 26. * u, rim, 150. * u],
+                        0.,
+                        line,
+                        None,
+                    );
                     continue;
                 }
                 if self
@@ -737,19 +754,18 @@ impl Dock {
                 }
                 images.draw(g, &s.key, active, b);
                 if !s.windows.is_empty() {
-                    let d = (3.3 * u).round().max(1.);
+                    let d = (8. * u).max(1.);
+                    let cx = x + n / 2.;
+                    let cy = t + h - 12. * u;
+                    let outer = d + rim;
                     shape(
                         g,
-                        [
-                            (x + (n - d) / 2.).round(),
-                            (t + h - 6. * dpi - d / 2.).round(),
-                            d,
-                            d,
-                        ],
-                        d / 2.,
-                        fg,
+                        [cx - outer / 2., cy - outer / 2., outer, outer],
+                        outer / 2.,
+                        contrast,
                         None,
                     );
+                    shape(g, [cx - d / 2., cy - d / 2., d, d], d / 2., fg, None);
                 }
                 if s.count != 0 {
                     let text = match s.count {
@@ -757,8 +773,8 @@ impl Dock {
                         100.. => "99+".to_owned(),
                         n => n.to_string(),
                     };
-                    let bh = n * 0.38;
-                    label(g, &text, x + n + 0.44 * bh, y - 0.44 * bh, bh, None);
+                    let bh = n * 64. / 132.;
+                    label(g, &text, x + n + bh / 4., y - bh / 4., bh, None);
                 }
             }
         });
@@ -903,16 +919,18 @@ fn edge_entry_and_leave_settle_at_the_configured_slide_endpoints() {
 #[test]
 fn pointer_keeps_its_position_as_icons_grow() {
     let mut d = Dock::default();
-    (d.width, d.height, d.base, d.max, d.dpi) = (1000, 160, 52., 91., 1.);
+    (d.width, d.height, d.base, d.max, d.dpi) = (1000, 320, 132., 231., 2.);
     let items = [
         Slot::new("a", "A"),
         Slot::new("b", "B"),
         Slot::new("c", "C"),
     ];
-    assert_eq!(d.layout(&items), [392., 76., 216., 80.]);
+    assert_eq!(d.layout(&items), [230., 108., 540., 202.]);
+    assert_eq!(d.boxes[0], [264., 143., 132.]);
+    assert_eq!(d.boxes[1], [434., 143., 132.]);
     d.anchor = Some(500.);
     d.blend = 1.;
     d.layout(&items);
-    assert_eq!(d.boxes[1][2], 91.);
-    assert!((d.boxes[1][0] + 45.5 - 500.).abs() < 0.01);
+    assert_eq!(d.boxes[1][2], 231.);
+    assert!((d.boxes[1][0] + 115.5 - 500.).abs() < 0.01);
 }

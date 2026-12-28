@@ -15,7 +15,7 @@ pub struct Press {
 #[test]
 fn dragging_a_pin_off_the_shelf_closes_and_reopens_its_gap() {
     let mut d = Dock::default();
-    (d.width, d.height, d.base, d.max, d.dpi) = (1000, 160, 52., 91., 1.);
+    (d.width, d.height, d.base, d.max, d.dpi) = (1000, 160, 66., 115.5, 1.);
     let slots = [Slot::new("a", "A"), Slot::new("b", "B")];
     d.pressed = Some(Press {
         index: 0,
@@ -24,24 +24,24 @@ fn dragging_a_pin_off_the_shelf_closes_and_reopens_its_gap() {
         remove: true,
         at: (0., 0.),
         grab: (0., 0.),
-        size: 52.,
+        size: 66.,
     });
-    d.shifts = vec![68., 0.];
+    d.shifts = vec![85., 0.];
     d.anchor = Some(500.);
     assert!(d.advance());
-    assert!((80. ..148.).contains(&d.layout(&slots)[2]));
+    assert!((100. ..185.).contains(&d.layout(&slots)[2]));
     for _ in 0..24 {
         d.advance();
     }
-    assert_eq!(d.layout(&slots)[2], 80.);
+    assert_eq!(d.layout(&slots)[2], 100.);
     assert_eq!(d.boxes[0][2], 0.);
     assert!(d.shifts.is_empty());
     d.pressed.as_mut().unwrap().remove = false;
     for _ in 0..24 {
         d.advance();
     }
-    assert_eq!(d.layout(&slots)[2], 148.);
-    assert_eq!(d.boxes[0][2], 52.);
+    assert_eq!(d.layout(&slots)[2], 185.);
+    assert_eq!(d.boxes[0][2], 66.);
 }
 
 fn pin(s: &Slot, before: Option<&str>, remove: bool) {

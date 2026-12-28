@@ -658,19 +658,29 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     0
 }
 pub unsafe fn open() {
-    let old = HWND_SETTINGS.get();
-    if !old.is_null() {
-        if IsIconic(old) != 0 {
-            ShowWindow(old, SW_RESTORE);
+    let mut h = HWND_SETTINGS.get();
+    if h.is_null() {
+        h = create();
+        if h.is_null() {
+            return;
         }
-        SetForegroundWindow(old);
-        return;
     }
-    let h = create();
-    if !h.is_null() {
-        ShowWindow(h, SW_SHOW);
-        SetForegroundWindow(h);
+    if IsIconic(h) != 0 {
+        ShowWindow(h, SW_RESTORE);
     }
+    if IsWindowVisible(h) == 0 {
+        // A hidden launch can override the first ShowWindow call.
+        SetWindowPos(
+            h,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+    }
+    SetForegroundWindow(h);
 }
 unsafe fn create() -> HWND {
     let inst = GetModuleHandleW(null());

@@ -3,7 +3,7 @@ mod draw;
 mod logo;
 mod menu;
 mod ticker;
-use crate::{actions, config, dock, shell, system};
+use crate::{actions, config, dock, icons::BLUETOOTH, shell, system};
 pub(crate) use draw::shadow;
 use std::{
     cell::{Cell, RefCell},
@@ -30,11 +30,17 @@ const VOLUME: &str = "7820ae73-23e3-4229-82c1-e41cb67d5b9c";
 const CALLBACK: u32 = WM_APP + 490;
 const FOREGROUND: u32 = WM_APP + 491;
 const CLASS: *const u16 = w!("MindowsRsMenuBar");
+const HEIGHT: i32 = 30;
 #[derive(Debug, Clone, PartialEq)]
 enum Item {
     Logo,
     App,
+    File,
+    Edit,
+    View,
+    Native(String, char),
     Window,
+    Help,
     Clock,
     Control,
     Battery,
@@ -47,6 +53,18 @@ enum Item {
     Space,
 }
 impl Item {
+    fn label(&self) -> Option<&str> {
+        Some(match self {
+            Self::File => "파일",
+            Self::Edit => "편집",
+            Self::View => "보기",
+            Self::Native(label, _) => label,
+            Self::Window => "윈도우",
+            Self::Help => "도움말",
+            _ => return None,
+        })
+    }
+
     fn drag(&self) -> Option<(&'static str, &str)> {
         match self {
             Self::Tray(s) => Some(("TrayOrder", s)),
@@ -74,7 +92,7 @@ struct Bar {
 struct TrayMenu {
     pid: u32,
     started: Instant,
-    signal: Option<(HWND, POINT)>,
+    electron: Option<(HWND, POINT)>,
 }
 thread_local! {
     static BARS:RefCell<Vec<Bar>>=const{RefCell::new(Vec::new())};
@@ -83,6 +101,7 @@ thread_local! {
     static PRIMARY:Cell<HWND>=const{Cell::new(null_mut())};
     static MENU_OWNER:Cell<Option<TrayMenu>>=const{Cell::new(None)};
     static NAME:RefCell<String>=RefCell::new("Mindows".to_owned());
+    static MENUS:RefCell<Vec<Item>>=RefCell::new(app_menus(null_mut()));
     static IME:Cell<&'static str>=const{Cell::new("")};
     static DRAG:RefCell<Option<Item>>=const{RefCell::new(None)};
     static TIP:RefCell<Option<(HWND,Vec<u16>)>>=const{RefCell::new(None)};
@@ -125,7 +144,7 @@ unsafe fn position(h: HWND) {
     }
     let mut data = appbar(h);
     data.rc = info.rcMonitor;
-    let height = scale(h, 28);
+    let height = scale(h, HEIGHT);
     data.rc.bottom = data.rc.top + height;
     if reserve {
         SHAppBarMessage(ABM_QUERYPOS, &mut data);
@@ -243,11 +262,66 @@ pub unsafe fn stop() {
     }
     UnregisterClassW(CLASS, GetModuleHandleW(null()));
 }
+fn native_label(text: &str) -> Option<(String, char)> {
+    let (before, after) = text.split_once('&')?;
+    let key = after.chars().next()?.to_ascii_lowercase();
+    if !key.is_ascii_alphanumeric() {
+        return None;
+    }
+    let label = if before.ends_with('(') && after.len() == 2 && after.ends_with(')') {
+        before[..before.len() - 1].trim().to_owned()
+    } else {
+        format!("{before}{after}")
+    };
+    (!label.is_empty()).then_some((label, key))
+}
+
+#[test]
+fn menu_mnemonics() {
+    assert_eq!(native_label("지갑(&W)"), Some(("지갑".into(), 'w')));
+    assert_eq!(native_label("&Tools"), Some(("Tools".into(), 't')));
+    assert_eq!(native_label("A && B"), None);
+}
+
+fn app_menus(h: HWND) -> Vec<Item> {
+    let mut items = vec![Item::File, Item::Edit, Item::View];
+    if !h.is_null() {
+        unsafe {
+            let menu = GetMenu(h);
+            for i in 0..GetMenuItemCount(menu).min(32) {
+                let mut buf = [0; 128];
+                let n = GetMenuStringW(menu, i as u32, buf.as_mut_ptr(), 128, MF_BYPOSITION);
+                if GetSubMenu(menu, i).is_null()
+                    || GetMenuState(menu, i as u32, MF_BYPOSITION) & (MF_DISABLED | MF_GRAYED) != 0
+                {
+                    continue;
+                }
+                if let Some((label, key)) =
+                    native_label(&String::from_utf16_lossy(&buf[..n as usize]))
+                {
+                    match label.to_lowercase().as_str() {
+                        "파일" | "file" | "편집" | "edit" | "보기" | "view" | "window" | "창"
+                        | "윈도우" | "help" | "도움말" => (),
+                        _ => items.push(Item::Native(label, key)),
+                    }
+                }
+            }
+        }
+    }
+    items.extend([Item::Window, Item::Help]);
+    items
+}
+
 pub unsafe fn refresh() {
     let fg = GetForegroundWindow();
-    if !fg.is_null() && fg != FG.get() && dock::is_app(fg) {
+    if fg != FG.get() && !fg.is_null() && IsIconic(fg) == 0 && dock::is_app(fg) {
         FG.set(fg);
         NAME.replace(dock::app_name(fg));
+        MENUS.replace(app_menus(fg));
+    } else if !FG.get().is_null() && (IsIconic(FG.get()) != 0 || IsWindowVisible(FG.get()) == 0) {
+        FG.set(null_mut());
+        NAME.replace("Mindows".to_owned());
+        MENUS.replace(app_menus(null_mut()));
     }
     ticker::enable(config::get()["ShowBtcTicker"].as_bool().unwrap_or(true));
     for h in BARS.with_borrow(|bars| bars.iter().map(|b| b.h).collect::<Vec<_>>()) {
@@ -455,15 +529,12 @@ unsafe fn tray_click(id: &str, msg: u32, p: POINT) {
     } else {
         crate::with_tray(|icons, _| {
             if let Some(i) = icons.iter().find(|i| i.key() == id) {
-                if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP) && !PRIMARY.get().is_null() {
-                    let signal = msg == WM_RBUTTONUP
-                        && std::path::Path::new(i.path())
-                            .file_name()
-                            .is_some_and(|name| name.eq_ignore_ascii_case("Signal.exe"));
+                if !PRIMARY.get().is_null() && watch_tray_menu(i.path(), msg) {
+                    let electron = msg != WM_LBUTTONUP && uses_electron_menu(i.path());
                     MENU_OWNER.set(Some(TrayMenu {
                         pid: crate::shell_pid(i.owner),
                         started: Instant::now(),
-                        signal: signal.then(|| (GetForegroundWindow(), p)),
+                        electron: electron.then(|| (GetForegroundWindow(), p)),
                     }));
                     SetTimer(PRIMARY.get(), 5, 10, None);
                 }
@@ -478,7 +549,27 @@ unsafe fn tray_click(id: &str, msg: u32, p: POINT) {
         });
     }
 }
-fn signal_popup(style: u32, r: RECT, bar: RECT, click: POINT) -> bool {
+fn is_chatgpt(path: &str) -> bool {
+    std::path::Path::new(path)
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("ChatGPT.exe"))
+}
+fn watch_tray_menu(path: &str, msg: u32) -> bool {
+    match msg {
+        // ChatGPT opens on press and may take focus before the release reaches the bar.
+        WM_RBUTTONDOWN => is_chatgpt(path),
+        WM_RBUTTONUP => !is_chatgpt(path),
+        WM_LBUTTONUP => true,
+        _ => false,
+    }
+}
+fn uses_electron_menu(path: &str) -> bool {
+    is_chatgpt(path)
+        || std::path::Path::new(path)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Signal.exe"))
+}
+fn electron_popup(style: u32, r: RECT, bar: RECT, click: POINT) -> bool {
     style & (WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE) == WS_POPUP
         && r.right - r.left < bar.right - bar.left
         && (r.left..r.right).contains(&click.x)
@@ -491,8 +582,8 @@ unsafe fn tray_menu(h: HWND) {
     {
         let mut menu = FindWindowW(w!("#32768"), null());
         if crate::shell_pid(menu) != request.pid || IsWindowVisible(menu) == 0 {
-            // Signal uses an Electron popup. Never reposition its main window.
-            let Some((previous, click)) = request.signal else {
+            // Only move a newly opened Electron popup, never the app's main window.
+            let Some((previous, click)) = request.electron else {
                 return;
             };
             menu = GetForegroundWindow();
@@ -508,7 +599,7 @@ unsafe fn tray_menu(h: HWND) {
                 .iter()
                 .copied()
                 .eq("Chrome_WidgetWin_1".encode_utf16())
-                || !signal_popup(
+                || !electron_popup(
                     GetWindowLongW(menu, GWL_STYLE) as u32,
                     bounds(menu),
                     bounds(h),
@@ -636,7 +727,8 @@ unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
         return;
     }
     if let Item::Tray(id) = &hit.item {
-        tray_click(id, msg, if id == VOLUME { anchor } else { p });
+        let below = id == VOLUME || (id == BLUETOOTH && msg == WM_RBUTTONUP);
+        tray_click(id, msg, if below { anchor } else { p });
         return;
     }
     if !matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP) {
@@ -645,6 +737,13 @@ unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
     if msg == WM_LBUTTONUP {
         match &hit.item {
             Item::Clock => return actions::keys(MOD_WIN, b'N' as u16),
+            Item::Native(_, key) => {
+                let target = FG.get();
+                if target == GetForegroundWindow() && dock::is_app(target) {
+                    PostMessageW(target, WM_SYSCOMMAND, SC_KEYMENU as usize, *key as isize);
+                }
+                return;
+            }
             Item::Control => {
                 VOLUME_X.set(None);
                 return actions::keys(MOD_WIN, b'A' as u16);
@@ -685,6 +784,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
             draw::flyout(h)
         }
         FOREGROUND => {
+            if MENU_OWNER.get().is_some_and(|m| m.electron.is_some()) {
+                tray_menu(h);
+            }
             update_ime();
             draw::flyout(h);
             if FG.get() != GetForegroundWindow() {
@@ -728,7 +830,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
     0
 }
 #[test]
-fn signal_popup_excludes_main_window_and_unrelated_clicks() {
+fn chatgpt_tracks_the_menu_before_release() {
+    let app = r"C:\Apps\ChatGPT.exe";
+    assert!(watch_tray_menu(app, WM_RBUTTONDOWN));
+    assert!(!watch_tray_menu(app, WM_RBUTTONUP));
+    assert!(!watch_tray_menu("Signal.exe", WM_RBUTTONDOWN));
+    assert!(watch_tray_menu("Signal.exe", WM_RBUTTONUP));
+}
+#[test]
+fn electron_popup_excludes_main_window_and_unrelated_clicks() {
     let bar = RECT {
         left: 0,
         top: 0,
@@ -743,9 +853,20 @@ fn signal_popup_excludes_main_window_and_unrelated_clicks() {
     };
     let p = POINT { x: 2681, y: 31 };
     let style = 0x96000000;
-    assert!(signal_popup(style, menu, bar, p));
-    assert!(!signal_popup(style | WS_THICKFRAME, menu, bar, p));
-    assert!(!signal_popup(
+    assert!(uses_electron_menu("Signal.exe"));
+    assert!(uses_electron_menu(r"C:\Apps\ChatGPT.exe"));
+    assert!(!uses_electron_menu("OtherChatGPT.exe"));
+    assert!(electron_popup(style, menu, bar, p));
+    let chatgpt = RECT {
+        left: 2502,
+        top: 7,
+        right: 3585,
+        bottom: 897,
+    };
+    let click = POINT { x: 2558, y: 34 };
+    assert!(electron_popup(style, chatgpt, bar, click));
+    assert!(!electron_popup(style | WS_THICKFRAME, menu, bar, p));
+    assert!(!electron_popup(
         style,
         RECT {
             bottom: 2400,
@@ -754,7 +875,7 @@ fn signal_popup_excludes_main_window_and_unrelated_clicks() {
         bar,
         p
     ));
-    assert!(!signal_popup(style, menu, bar, POINT { x: 100, ..p }));
+    assert!(!electron_popup(style, menu, bar, POINT { x: 100, ..p }));
 }
 #[test]
 fn preserves_hidden_while_dragging() {

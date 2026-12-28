@@ -211,56 +211,19 @@ pub(super) unsafe fn flyout(bar: HWND) {
     }
 }
 
-unsafe fn wallpaper(height: i32) -> Option<bool> {
-    use std::os::windows::ffi::OsStrExt;
-    thread_local! {static CACHE:Cell<Option<(std::time::SystemTime,bool)>>=const{Cell::new(None)};}
-    let path = std::path::PathBuf::from(std::env::var_os("APPDATA")?)
-        .join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
-    let time = path.metadata().ok()?.modified().ok()?;
-    if let Some((_, v)) = CACHE.get().filter(|(t, _)| *t == time) {
-        return Some(v);
-    }
-    let mut bmp = null_mut();
-    if gp::GdipCreateBitmapFromFile(
-        path.as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<_>>()
-            .as_ptr(),
-        &mut bmp,
-    ) != 0
-    {
-        return None;
-    }
-    let (mut w, mut h, mut sum, mut count) = (0, 0, 0u64, 0);
-    gp::GdipGetImageWidth(bmp.cast(), &mut w);
-    gp::GdipGetImageHeight(bmp.cast(), &mut h);
-    for y in (0..(h as i32 * height / GetSystemMetrics(SM_CYSCREEN).max(1)).max(1)).step_by(4) {
-        for x in (0..w as i32).step_by(16) {
-            let mut c = 0;
-            if gp::GdipBitmapGetPixel(bmp, x, y, &mut c) == 0 {
-                sum += (722 * (c & 255) + 7152 * (c >> 8 & 255) + 2126 * (c >> 16 & 255)) as u64;
-                count += 1;
-            }
-        }
-    }
-    gp::GdipDisposeImage(bmp.cast());
-    let light = sum >= 1280000 * count;
-    CACHE.set(Some((time, light)));
-    Some(light)
-}
 unsafe fn clock() -> String {
     let mut t = SYSTEMTIME::default();
     GetLocalTime(&mut t);
     format!(
-        "{}월 {}일 ({}) {} {}:{:02}:{:02}",
-        t.wMonth,
+        "{} {} {}  {}:{:02}:{:02} {}",
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][t.wDayOfWeek as usize],
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            [t.wMonth as usize - 1],
         t.wDay,
-        ["일", "월", "화", "수", "목", "금", "토"][t.wDayOfWeek as usize],
-        if t.wHour >= 12 { "오후" } else { "오전" },
         (t.wHour + 11) % 12 + 1,
         t.wMinute,
-        t.wSecond
+        t.wSecond,
+        if t.wHour >= 12 { "PM" } else { "AM" }
     )
 }
 pub(super) unsafe fn rounded(dc: HDC, r: RECT, radius: i32, color: u32) {
@@ -310,6 +273,7 @@ fn title_advances_scale_with_dpi() {
     }
 }
 pub(super) unsafe fn render(h: HWND) {
+    const DARK_HOVER_ALPHA: u32 = 51;
     let Some((hover, previous)) = BARS.with_borrow_mut(|b| {
         b.iter_mut()
             .find(|bar| bar.h == h)
@@ -319,7 +283,7 @@ pub(super) unsafe fn render(h: HWND) {
     };
     let r = bounds(h);
     let (width, height) = (r.right - r.left, r.bottom - r.top);
-    let scale = height as f32 / 28.;
+    let scale = height as f32 / HEIGHT as f32;
     let (s, fonts, cached) = match previous {
         Some(c) if c.width == width && c.height == height => {
             (c.surface, c.fonts, (c.hover == hover).then_some(c.state))
@@ -331,8 +295,8 @@ pub(super) unsafe fn render(h: HWND) {
             (
                 surface,
                 [
-                    Font::new(13. * scale, false),
-                    Font::new(13. * scale, true),
+                    Font::new(13.75 * scale, false),
+                    Font::new(14. * scale, true),
                     Font::new(12. * scale, true),
                     Font::new(12.5 * scale, true),
                 ],
@@ -341,17 +305,16 @@ pub(super) unsafe fn render(h: HWND) {
         }
     };
     let dc = s.dc;
-    let d = |n: i32| (n * height + 14) / 28;
+    let d = |n: i32| (n * height + HEIGHT / 2) / HEIGHT;
     let cfg = config::get();
     let transparent = cfg["MenuBarTransparent"].as_bool().unwrap_or(true);
-    let light = if transparent { wallpaper(height) } else { None }.unwrap_or_else(shell::light);
+    let light = !transparent && shell::light();
     let (fg, bg) = match (light, transparent) {
-        (true, true) => (0, 0xffffff),
-        (false, true) => (0xffffff, 0),
+        (_, true) => (0xffffff, 0),
         (true, false) => (0x1c1c1c, 0xffffff),
         _ => (0xf5f5f5, 0x2b2b2b),
     };
-    let [regular, bold, ime, latin] = &fonts;
+    let [regular, bold, menu_font, latin] = &fonts;
     let measure = |dc, s: &str| regular.width(dc, &s.encode_utf16().collect::<Vec<_>>());
     let draw_text = |dc, x, w, height, s: &str, c| {
         // Fractional slot edges can leave GDI+ just short of the measured width.
@@ -427,7 +390,7 @@ pub(super) unsafe fn render(h: HWND) {
                 .unwrap_or(usize::MAX)
         });
         // Round shared edges only once so fractional DPI does not shift the entire tray.
-        let mut right = width as f32 - 8. * scale;
+        let mut right = width as f32 - 10. * scale;
         let advance = |s: &str| regular.advance(dc, &s.encode_utf16().collect::<Vec<_>>());
         let mut add = |item, dip: f32, text: f32| {
             let edge = right.round() as i32;
@@ -437,9 +400,8 @@ pub(super) unsafe fn render(h: HWND) {
             right + span / 2.
         };
         let clock_width = advance(&time);
-        let clock_center = width as f32 - 18. * scale - clock_width / 2.;
-        add(Item::Clock, 20., clock_width);
-        let control_center = add(Item::Control, 32.5, 0.);
+        let clock_center = add(Item::Clock, 20., clock_width);
+        let control_center = add(Item::Control, 36., 0.);
         if battery {
             add(Item::Battery, 51.5, advance(&level));
         }
@@ -449,13 +411,13 @@ pub(super) unsafe fn render(h: HWND) {
             0.,
         );
         if !IME.get().is_empty() {
-            add(Item::Ime, 41.5, 0.);
+            add(Item::Ime, 36., 0.);
         }
         for id in tray.into_iter().rev() {
             if id == VOLUME {
                 add(Item::Tray(id), 42.4, advance(&sound));
             } else {
-                add(Item::Tray(id), 34., 0.);
+                add(Item::Tray(id), 36., 0.);
             }
         }
         for u in users.iter().rev() {
@@ -480,7 +442,7 @@ pub(super) unsafe fn render(h: HWND) {
                 *last = (
                     name.clone(),
                     height,
-                    title_width(&title, 13. * scale)
+                    title_width(&title, 14. * scale)
                         .ok()
                         .filter(|width| (width - advance).abs() <= 4. * scale)
                         .unwrap_or(advance),
@@ -488,19 +450,38 @@ pub(super) unsafe fn render(h: HWND) {
             }
             last.2
         });
-        let app_end = 63. * scale + kerned;
+        let app_end = 65. * scale + kerned;
         let correction = (kerned - advance).round() as i32;
-        let window_end = app_end
-            + 18. * scale
-            + regular.advance(dc, &"윈도우".encode_utf16().collect::<Vec<_>>());
-        let window_center = (app_end + window_end) / 2.;
-        let app_end = app_end.round() as i32;
-        let ww = window_end.round() as i32 - app_end;
-        let end = app_end.min(right.round() as i32 - ww);
+        let span = |item: &Item| {
+            18.5 * scale
+                + menu_font.advance(
+                    dc,
+                    &item.label().unwrap().encode_utf16().collect::<Vec<_>>(),
+                )
+        };
+        let window = span(&Item::Window);
+        let mut edge = app_end.min(right - window);
         hit(&mut hits, d(9), app, Item::Logo);
-        if end > app {
-            hit(&mut hits, app, end, Item::App);
-            hit(&mut hits, end, end + ww, Item::Window)
+        if edge.round() as i32 > app {
+            hit(&mut hits, app, edge.round() as i32, Item::App);
+            MENUS.with_borrow(|menus| {
+                let mut reserve = window;
+                for item in menus {
+                    if *item == Item::Window {
+                        reserve = 0.;
+                    }
+                    let next = edge + span(item);
+                    if (next + reserve).round() <= right.round() {
+                        hit(
+                            &mut hits,
+                            edge.round() as i32,
+                            next.round() as i32,
+                            item.clone(),
+                        );
+                        edge = next;
+                    }
+                }
+            });
         }
         let same_layout = BARS.with_borrow(|bars| bars.iter().any(|b| b.h == h && b.hits == hits));
         partial = same_layout && cached == Some(state.finish());
@@ -526,13 +507,9 @@ pub(super) unsafe fn render(h: HWND) {
             }
         }
         // Black/white mattes recover per-pixel alpha for ClearType-free GDI text and masked icons.
-        for pass in 0..=i32::from(transparent || !light) {
+        for pass in 0..=i32::from(!light) {
             SetViewportOrgEx(dc, 0, height * pass, null_mut());
-            let matte = if transparent || !light {
-                pass as u32 * 0xffffff
-            } else {
-                bg
-            };
+            let matte = if !light { pass as u32 * 0xffffff } else { bg };
             let brush = CreateSolidBrush(matte);
             if !partial {
                 FillRect(
@@ -565,7 +542,7 @@ pub(super) unsafe fn render(h: HWND) {
                 let (x, w) = (e.left, e.right - e.left);
                 let center = x + w / 2;
                 if e.item == hover && e.item != Item::Ticker {
-                    let shade = if light { 31 } else { 51 };
+                    let shade = if light { 31 } else { DARK_HOVER_ALPHA };
                     let c = if light {
                         (matte & 255) * (255 - shade) / 255
                     } else {
@@ -577,7 +554,7 @@ pub(super) unsafe fn render(h: HWND) {
                             left: x + d(1),
                             right: x + w - d(1),
                             top: d(3),
-                            bottom: d(25),
+                            bottom: height - d(3),
                         },
                         d(5),
                         c * 0x10101,
@@ -591,20 +568,25 @@ pub(super) unsafe fn render(h: HWND) {
                         RECT {
                             left: x + correction,
                             right: x + w,
-                            top: 0,
-                            bottom: height,
+                            top: -d(1),
+                            bottom: height - d(1),
                         },
                         fg,
                         gp::StringAlignmentCenter,
                     ),
-                    Item::Window | Item::Clock => {
+                    item if item.label().is_some() || *item == Item::Clock => {
                         // Preserve fractional centers and avoid grid fitting mixed Hangul and digits.
-                        let (label, mid, dy) = if e.item == Item::Clock {
-                            (time.as_str(), clock_center, 0.)
+                        let (font, label, mid, dy) = if e.item == Item::Clock {
+                            (regular, time.as_str(), clock_center, -scale)
                         } else {
-                            ("윈도우", window_center + (end - app_end) as f32, 0.5)
+                            (
+                                menu_font,
+                                item.label().unwrap(),
+                                x as f32 + w as f32 / 2.,
+                                -1.5 * scale,
+                            )
                         };
-                        regular.draw_outline(
+                        font.draw_outline(
                             dc,
                             &label.encode_utf16().collect::<Vec<_>>(),
                             RECT {
@@ -636,6 +618,9 @@ pub(super) unsafe fn render(h: HWND) {
                         logo::status(dc, x + d(9), height, fg, matte, Some(waves), true);
                         draw_text(dc, x + d(33), w - d(42), height, &sound, fg);
                     }
+                    Item::Tray(id) if id == BLUETOOTH => {
+                        logo::bluetooth(dc, x as f32 + w as f32 / 2., height, fg);
+                    }
                     Item::Tray(id) => {
                         if let Some(i) = icons.iter().find(|i| i.key() == *id) {
                             SetViewportOrgEx(
@@ -645,6 +630,19 @@ pub(super) unsafe fn render(h: HWND) {
                                 null_mut(),
                             );
                             let brush = CreateSolidBrush(matte);
+                            if !light && e.item == hover {
+                                // Keep the hover highlight out of the icon's monochrome mask.
+                                FillRect(
+                                    dc,
+                                    &RECT {
+                                        left: 0,
+                                        top: 0,
+                                        right: d(16),
+                                        bottom: d(16),
+                                    },
+                                    brush,
+                                );
+                            }
                             i.draw_on(dc, 0, d(16), d(16), brush);
                             DeleteObject(brush);
                             SetViewportOrgEx(dc, 0, height * pass, null_mut());
@@ -657,7 +655,7 @@ pub(super) unsafe fn render(h: HWND) {
                             } else {
                                 fg
                             };
-                            if !logo::draw(dc, &i.logo, x + d(10), d(7), d(14), color) {
+                            if !logo::draw(dc, &i.logo, x + d(10), d(8), d(14), color) {
                                 draw_text(
                                     dc,
                                     x + d(10),
@@ -671,20 +669,20 @@ pub(super) unsafe fn render(h: HWND) {
                         }
                     }
                     Item::Ime => {
-                        let half = (10.75 * scale).round() as i32;
+                        let half = (10.25 * scale).round() as i32;
                         let offset = (0.7 * scale).round() as i32;
                         rounded(
                             dc,
                             RECT {
                                 left: center - half,
                                 right: center + half,
-                                top: (6.25 * scale).round() as i32,
-                                bottom: (21.75 * scale).round() as i32,
+                                top: (6. * scale).round() as i32,
+                                bottom: (24. * scale).round() as i32,
                             },
-                            (4.2 * scale).round() as i32,
+                            (3. * scale).round() as i32,
                             fg,
                         );
-                        let font = if IME.get() == "A" { latin } else { ime };
+                        let font = if IME.get() == "A" { latin } else { menu_font };
                         font.draw(
                             dc,
                             &IME.get().encode_utf16().collect::<Vec<_>>(),
@@ -709,8 +707,8 @@ pub(super) unsafe fn render(h: HWND) {
                                 RECT {
                                     left: x + ((10. + l) * scale).round() as i32,
                                     right: x + ((10. + r) * scale).round() as i32,
-                                    top: (t * scale).round() as i32,
-                                    bottom: (b * scale).round() as i32,
+                                    top: ((t + 1.) * scale).round() as i32,
+                                    bottom: ((b + 1.) * scale).round() as i32,
                                 },
                                 (radius * scale).round() as i32,
                                 c,
@@ -755,16 +753,6 @@ pub(super) unsafe fn render(h: HWND) {
     GdiFlush();
     let n = (width * height) as usize;
     let (dark, white) = std::slice::from_raw_parts_mut(s.bits, 2 * n).split_at_mut(n);
-    let composite = |dark: &mut [u32], white: &[u32]| {
-        for (v, w) in dark.iter_mut().zip(white.iter()) {
-            let a = if transparent || !light {
-                255 - (w & 255).saturating_sub(*v & 255).min(254)
-            } else {
-                255
-            };
-            *v = (*v & 0xffffff) | (a << 24);
-        }
-    };
     if partial {
         for hit in hits
             .iter()
@@ -772,16 +760,18 @@ pub(super) unsafe fn render(h: HWND) {
         {
             for row in (0..n).step_by(width as usize) {
                 let range = row + hit.left.max(0) as usize..row + hit.right.max(0) as usize;
-                composite(&mut dark[range.clone()], &white[range]);
+                let pixels = &mut dark[range.clone()];
+                recover_alpha(pixels, &white[range], light);
+                if transparent {
+                    shade_bar(pixels);
+                }
             }
         }
     } else {
-        composite(dark, white);
-    }
-    if !partial {
+        recover_alpha(dark, white, light);
         let size = d(16);
         for hit in &hits {
-            if matches!(&hit.item,Item::Tray(id) if id!=VOLUME) {
+            if matches!(&hit.item,Item::Tray(id) if id!=VOLUME && id!=BLUETOOTH) {
                 let dx = hit.right - hit.left - size;
                 let dy = height - size;
                 let x = hit.left + dx / 2;
@@ -794,6 +784,15 @@ pub(super) unsafe fn render(h: HWND) {
                             (dy / 2) as usize,
                             size as usize,
                         );
+                        if hit.item == hover {
+                            for row in (dy / 2)..(dy / 2 + size) {
+                                let start = (row * width + x) as usize;
+                                for px in &mut dark[start..start + size as usize] {
+                                    let white = (255 - (*px >> 24)) * DARK_HOVER_ALPHA / 255;
+                                    *px = px.saturating_add(white * 0x01010101);
+                                }
+                            }
+                        }
                     }
                     let start = ((dy / 2) * width + x) as usize;
                     center_icon(
@@ -806,10 +805,13 @@ pub(super) unsafe fn render(h: HWND) {
                 }
             }
         }
+        if transparent {
+            shade_bar(dark);
+        }
     }
     if !light && !transparent {
         for px in dark {
-            let matte = (255 - (*px >> 24)) * (bg & 255) / 255;
+            let matte = (255 - (*px >> 24).max(1)) * (bg & 255) / 255;
             *px = 0xff000000 | ((*px & 0xffffff).saturating_add(matte * 0x10101));
         }
     }
@@ -846,6 +848,22 @@ pub(super) unsafe fn render(h: HWND) {
             bar.overflow = overflow
         }
     });
+}
+fn recover_alpha(dark: &mut [u32], white: &[u32], light: bool) {
+    for (v, w) in dark.iter_mut().zip(white) {
+        let a = if light {
+            255
+        } else {
+            255 - (w & 255).saturating_sub(*v & 255)
+        };
+        *v = (*v & 0xffffff) | (a << 24);
+    }
+}
+fn shade_bar(pixels: &mut [u32]) {
+    for px in pixels {
+        let a = (*px >> 24).max(1);
+        *px = (*px & 0xffffff) | ((a + (255 - a) / 4) << 24);
+    }
 }
 // Half-pixel offsets on premultiplied BGRA keep transparent edges centered at fractional DPI.
 fn center_icon(p: &mut [u32], stride: usize, size: usize, horizontal: bool, vertical: bool) {
@@ -898,6 +916,15 @@ fn tint(pixels: &mut [u32], stride: usize, x: usize, y: usize, size: usize) {
     }
 }
 #[test]
+fn transparent_tray_keeps_background_and_partial_edges_neutral() {
+    let mut pixels = [0; 4];
+    let white = [0xffffff, 0x7f7f7f, 0, 0];
+    recover_alpha(&mut pixels, &white, false);
+    tint(&mut pixels, 2, 0, 0, 2);
+    shade_bar(&mut pixels);
+    assert_eq!(pixels, [0x40000000, 0x9f808080, 0xffffffff, 0xffffffff]);
+}
+#[test]
 fn monochrome_tint_preserves_color_and_alpha() {
     let mut pixels = [0xff101010, 0x80000000, 0xff000000, 0xff000000];
     tint(&mut pixels, 2, 0, 0, 2);
@@ -921,6 +948,14 @@ fn logo_gradient_and_control_cutouts() {
         assert!(rgb(67, 23) > 0xd0d0d0);
         assert_eq!(rgb(127, 23), 0);
         assert_eq!(rgb(115, 23), 0xffffff);
+        assert_eq!(rgb(127, 39), 0);
+        assert_eq!(rgb(115, 39), 0xffffff);
+        PatBlt(s.dc, 0, 0, 160, 63, BLACKNESS);
+        logo::bluetooth(s.dc, 120., 63, 0xffffff);
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts(s.bits, 160 * 63);
+        assert_eq!(pixels[31 * 160 + 120] & 0xffffff, 0xffffff);
+        assert_eq!(pixels[24 * 160 + 123] & 0xffffff, 0);
     }
 }
 #[test]
@@ -978,5 +1013,61 @@ fn status_uses_second_matte() {
         let (first, second) = std::slice::from_raw_parts(s.bits, 40 * 56).split_at(40 * 28);
         assert!(first.iter().all(|v| v & 0xffffff == 0));
         assert!(second.iter().any(|v| v & 0xffffff != 0));
+    }
+}
+
+#[test]
+fn menu_hit_regions_follow_rendered_width() {
+    unsafe {
+        let _g = crate::icons::GdiPlus::start().unwrap();
+        NAME.replace("Tategoshi Wallet".into());
+        MENUS.with_borrow_mut(|items| items.insert(3, Item::Native("지갑".into(), 'w')));
+        for width in [1920, 1100] {
+            let h = CreateWindowExW(
+                WS_EX_LAYERED,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                width,
+                60,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!h.is_null());
+            BARS.with_borrow_mut(|bars| {
+                bars.push(Bar {
+                    h,
+                    monitor: null_mut(),
+                    hits: vec![],
+                    overflow: vec![],
+                    hover: Item::Space,
+                    reserve: false,
+                    cache: None,
+                })
+            });
+            render(h);
+            let mut bar = BARS.with_borrow_mut(|bars| bars.pop().unwrap());
+            DestroyWindow(h);
+            assert!(bar.cache.is_some());
+            bar.hits.sort_by_key(|e| e.left);
+            assert!(bar
+                .hits
+                .windows(2)
+                .all(|pair| pair[0].right <= pair[1].left));
+            assert!(bar.hits.iter().any(|e| e.item == Item::Window));
+            if width == 1920 {
+                assert_eq!(
+                    bar.hits
+                        .iter()
+                        .filter_map(|e| e.item.label())
+                        .collect::<Vec<_>>(),
+                    ["파일", "편집", "보기", "지갑", "윈도우", "도움말"]
+                );
+            }
+        }
     }
 }

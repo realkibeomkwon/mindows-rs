@@ -9,6 +9,46 @@ struct Pixels {
     height: i32,
 }
 
+impl Pixels {
+    // GDI+ path clipping has binary edges. Mask the premultiplied source before scaling.
+    fn round_corners(&mut self, [x, y, w, h]: [f32; 4]) {
+        let radius = w.max(h) / 4.;
+        let width = self.width as usize;
+        for (i, p) in self.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let dx = ((i % width) as f32 + 0.5 - x - w / 2.).abs() - radius;
+            let dy = ((i / width) as f32 + 0.5 - y - h / 2.).abs() - radius;
+            if dx > 0. && dy > 0. {
+                let coverage = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+                for c in p {
+                    *c = (*c as f32 * coverage).round() as u8;
+                }
+            }
+        }
+    }
+
+    fn artwork(&self) -> ([f32; 4], bool) {
+        let (mut left, mut top, mut right, mut bottom) = (self.width, self.height, 0, 0);
+        let mut solid = 0;
+        for (i, p) in self.data.as_chunks::<4>().0.iter().enumerate() {
+            if p[3] < 32 {
+                continue;
+            }
+            let (x, y) = (i as i32 % self.width, i as i32 / self.width);
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+            solid += i32::from(p[3] >= 192);
+        }
+        if right == 0 {
+            return ([0., 0., self.width as f32, self.height as f32], false);
+        }
+        let (w, h) = (right - left, bottom - top);
+        let tile = solid * 100 < 86 * w.max(h).pow(2);
+        ([left as f32, top as f32, w as f32, h as f32], tile)
+    }
+}
+
 unsafe fn extract(path: &str) -> Option<Pixels> {
     use windows::{
         core::PCWSTR,
@@ -21,7 +61,7 @@ unsafe fn extract(path: &str) -> Option<Pixels> {
     let mut bitmap = null_mut();
     let mut icon = null_mut();
     if path.to_ascii_lowercase().ends_with(".exe")
-        && PrivateExtractIconsW(file.as_ptr(), 0, 128, 128, &mut icon, null_mut(), 1, 0) == 1
+        && PrivateExtractIconsW(file.as_ptr(), 0, 256, 256, &mut icon, null_mut(), 1, 0) == 1
     {
         let mut info = ICONINFO::default();
         if GetIconInfo(icon, &mut info) != 0 {
@@ -35,7 +75,7 @@ unsafe fn extract(path: &str) -> Option<Pixels> {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(file.as_ptr()), None).ok()?;
         bitmap = factory
-            .GetImage(SIZE { cx: 128, cy: 128 }, SIIGBF_ICONONLY)
+            .GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_ICONONLY)
             .ok()?
             .0;
     }
@@ -76,6 +116,18 @@ unsafe fn extract(path: &str) -> Option<Pixels> {
             for i in 0..3 {
                 p[i] = (p[i] as u16 * p[3] as u16 / 255) as u8;
             }
+        }
+    }
+    // Pure white glyphs disappear against the white tile.
+    if data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| p[..3].iter().all(|&c| c == p[3]))
+    {
+        for p in data.as_chunks_mut::<4>().0 {
+            let tone = p[3] / 6;
+            p[..3].fill(tone);
         }
     }
     if shell_icon {
@@ -163,7 +215,7 @@ impl Drop for Image {
         }
     }
 }
-type Loaded = (String, Option<Pixels>);
+type Loaded = (String, Option<(Pixels, [f32; 4], bool)>, bool);
 pub struct Images {
     requests: Sender<(String, String, usize)>,
     results: Receiver<Loaded>,
@@ -187,7 +239,18 @@ impl Images {
                         extract(&exe)
                     }
                 });
-                if tx.send((key, pixels)).is_err() {
+                let native = key == TRASH
+                    || filename(&key) == "explorer.exe"
+                    || filename(&exe) == "explorer.exe"
+                    || std::path::Path::new(&key).is_dir();
+                let pixels = pixels.map(|mut pixels| {
+                    let (bounds, sparse) = pixels.artwork();
+                    if !native && !sparse {
+                        pixels.round_corners(bounds);
+                    }
+                    (pixels, bounds, sparse)
+                });
+                if tx.send((key, pixels, native)).is_err() {
                     break;
                 }
                 PostMessageW(owner as HWND, LOADED, 0, 0);
@@ -218,14 +281,13 @@ impl Images {
             self.light = light;
             let root = std::env::var("WINDIR").unwrap_or_default();
             let folder = r"SystemApps\MicrosoftWindows.Client.Core_cw5n1h2txyewy\StartMenu\Assets\SearchIcons";
-            let theme = if light { "Light" } else { "Dark" };
             self.search = ["Off", "On"].map(|state| {
                 let file = wide(&format!(
-                    r"{root}\{folder}\SearchIcon{state}{theme}.scale-400.png"
+                    r"{root}\{folder}\SearchIcon{state}Light.scale-400.png"
                 ));
                 let mut img = null_mut();
                 GdipLoadImageFromFile(file.as_ptr(), &mut img);
-                Image(img, None)
+                Image(img, None).styled(false, [21., 20., 86., 86.], true)
             });
         }
         self.cache.retain(|k, _| slots.iter().any(|s| &s.key == k));
@@ -254,8 +316,10 @@ impl Images {
                     .send((s.key.clone(), s.exe.clone(), owner as usize));
             }
         }
-        while let Result::Ok((key, pixels)) = self.results.try_recv() {
-            if let (Some(entry), Some(pixels)) = (self.cache.get_mut(&key), pixels) {
+        while let Result::Ok((key, pixels, native)) = self.results.try_recv() {
+            if let (Some(entry), Some((pixels, bounds, sparse))) =
+                (self.cache.get_mut(&key), pixels)
+            {
                 let mut img = null_mut();
                 if GdipCreateBitmapFromScan0(
                     pixels.width,
@@ -266,7 +330,7 @@ impl Images {
                     &mut img,
                 ) == 0
                 {
-                    *entry = Image(img.cast(), Some(pixels));
+                    *entry = Image(img.cast(), Some(pixels)).styled(native, bounds, sparse);
                     changed = true;
                 }
             }
@@ -274,17 +338,91 @@ impl Images {
         changed
     }
     pub unsafe fn draw(&self, g: *mut GpGraphics, key: &str, active: bool, [x, y, n]: [f32; 3]) {
-        let (img, pad) = if key == SEARCH {
-            (&self.search[active as usize], n * 0.1)
+        let img = if key == SEARCH {
+            &self.search[active as usize]
         } else if let Some(i) = self.cache.get(key) {
-            (i, 0.)
+            i
         } else {
             return;
         };
-        img.paint(g, x + pad, y + pad, n - 2. * pad);
+        let unit = n / 116.;
+        img.paint(g, x - 6. * unit, y - 5. * unit, 128. * unit);
     }
 }
 impl Image {
+    // Bake the tile and shadow once so magnification only scales one bitmap.
+    unsafe fn styled(self, native: bool, bounds: [f32; 4], sparse: bool) -> Self {
+        if self.0.is_null() {
+            return self;
+        }
+        let mut output = Pixels {
+            data: vec![0; 128 * 128 * 4],
+            width: 128,
+            height: 128,
+        };
+        let mut bitmap = null_mut();
+        if GdipCreateBitmapFromScan0(128, 128, 512, PARGB, output.data.as_mut_ptr(), &mut bitmap)
+            != 0
+        {
+            return self;
+        }
+        let mut g = null_mut();
+        if GdipGetImageGraphicsContext(bitmap.cast(), &mut g) != 0 {
+            GdipDisposeImage(bitmap.cast());
+            return self;
+        }
+        let (bounds, tile) = if let Some(pixels) = &self.1 {
+            let [x, y, w, h] = bounds;
+            let tile = sparse && !native;
+            let scale = if tile { 93. } else { 116. } / w.max(h);
+            (
+                [
+                    64. - (x + w / 2.) * scale,
+                    63. - (y + h / 2.) * scale,
+                    pixels.width as f32 * scale,
+                    pixels.height as f32 * scale,
+                ],
+                tile,
+            )
+        } else {
+            (bounds, true)
+        };
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias8x8);
+        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+        GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+        if !native {
+            for spread in 0..4 {
+                let s = spread as f32;
+                let size = 116. + 2. * s;
+                shape(g, [6. - s, 7. - s, size, size], 29. + s, 0x0b000000, None);
+            }
+        }
+        if tile {
+            shape(g, [6., 5., 116., 116.], 29., 0xffffffff, None);
+        }
+        let [x, y, w, h] = bounds;
+        let status = GdipDrawImageRect(g, self.0, x, y, w, h);
+        if !native {
+            shape(
+                g,
+                [6.75, 5.75, 114.5, 114.5],
+                28.25,
+                0,
+                Some((
+                    &[0x48ffffff, 0x12ffffff, 0x09000000, 0x25ffffff],
+                    &[0., 0.18, 0.8, 1.],
+                    1.5,
+                )),
+            );
+        }
+        GdipDeleteGraphics(g);
+        if status != 0 {
+            GdipDisposeImage(bitmap.cast());
+            return self;
+        }
+        Image(bitmap.cast(), Some(output))
+    }
+
     unsafe fn paint(&self, g: *mut GpGraphics, x: f32, y: f32, n: f32) {
         if let Some(pixels) = &self.1 {
             let w = pixels.width as f32;
@@ -399,6 +537,22 @@ pub unsafe fn layer(hwnd: HWND, pos: POINT, w: i32, h: i32, paint: impl FnOnce(*
     }
 }
 
+unsafe fn rounded_path([x, y, w, h]: [f32; 4], r: f32) -> *mut GpPath {
+    let mut p = null_mut();
+    GdipCreatePath(FillModeWinding, &mut p);
+    let d = r * 2.;
+    for (u, v, a) in [
+        (x, y, 180.),
+        (x + w - d, y, 270.),
+        (x + w - d, y + h - d, 0.),
+        (x, y + h - d, 90.),
+    ] {
+        GdipAddPathArc(p, u, v, d, d, a, 90.);
+    }
+    GdipClosePathFigure(p);
+    p
+}
+
 pub unsafe fn shape(
     g: *mut GpGraphics,
     [x, y, w, h]: [f32; 4],
@@ -411,18 +565,7 @@ pub unsafe fn shape(
     if r <= 0. {
         GdipFillRectangle(g, fill.cast(), x, y, w, h);
     } else {
-        let mut p = null_mut();
-        GdipCreatePath(FillModeWinding, &mut p);
-        let d = r * 2.;
-        for (u, v, a) in [
-            (x, y, 180.),
-            (x + w - d, y, 270.),
-            (x + w - d, y + h - d, 0.),
-            (x, y + h - d, 90.),
-        ] {
-            GdipAddPathArc(p, u, v, d, d, a, 90.);
-        }
-        GdipClosePathFigure(p);
+        let p = rounded_path([x, y, w, h], r);
         if color != 0 {
             GdipFillPath(g, fill.cast(), p);
         }
@@ -475,18 +618,8 @@ pub unsafe fn label(
     if GdipCreateFontFamilyFromName(w!("Segoe UI"), null_mut(), &mut family) != 0 {
         GdipGetGenericFontFamilySansSerif(&mut family);
     }
-    let style = if tag.is_some() {
-        FontStyleRegular
-    } else {
-        FontStyleBold
-    };
-    GdipCreateFont(
-        family,
-        height * if tag.is_some() { 13. / 24. } else { 0.62 },
-        style,
-        UnitPixel,
-        &mut font,
-    );
+    let size = height * if tag.is_some() { 13. / 24. } else { 0.5 };
+    GdipCreateFont(family, size, FontStyleRegular, UnitPixel, &mut font);
     GdipStringFormatGetGenericTypographic(&mut fmt);
     GdipSetStringFormatFlags(
         fmt,
@@ -553,9 +686,16 @@ pub unsafe fn label(
     } else {
         shape(
             g,
+            [cx - width / 2., top + height * 0.05, width, height],
+            height / 2.,
+            0x28000000,
+            None,
+        );
+        shape(
+            g,
             [cx - width / 2., top, width, height],
             height / 2.,
-            0xffea4b45,
+            0xf2ff3b30,
             None,
         );
     }
@@ -575,8 +715,8 @@ pub unsafe fn label(
             s.as_ptr(),
             -1,
             family,
-            style,
-            height * 0.62,
+            FontStyleRegular,
+            size,
             &layout,
             fmt,
         ) == 0
@@ -591,6 +731,54 @@ pub unsafe fn label(
     GdipDeleteStringFormat(fmt);
     GdipDeleteFont(font);
     GdipDeleteFontFamily(family);
+}
+
+#[test]
+fn square_artwork_keeps_its_color_with_rounded_corners() {
+    let _gdi = crate::icons::GdiPlus::start().expect("GDI+");
+    let mut src = Pixels {
+        data: [0, 120, 255, 255].repeat(64 * 64),
+        width: 64,
+        height: 64,
+    };
+    let (bounds, sparse) = src.artwork();
+    src.round_corners(bounds);
+    assert!(src
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| (1..255).contains(&p[3])));
+    unsafe {
+        let mut icon = null_mut();
+        assert_eq!(
+            GdipCreateBitmapFromScan0(64, 64, 256, PARGB, src.data.as_ptr(), &mut icon),
+            0
+        );
+        let styled = Image(icon.cast(), Some(src)).styled(false, bounds, sparse);
+        let data = &styled.1.as_ref().unwrap().data;
+        let center = (64 * 128 + 64) * 4;
+        assert_eq!(&data[center..center + 4], &[0, 120, 255, 255]);
+        assert!(data[(7 * 128 + 8) * 4 + 3] < 32);
+    }
+}
+
+#[test]
+fn artwork_ignores_padding_and_distinguishes_sparse_icons() {
+    let mut pixels = Pixels {
+        data: vec![0; 16 * 12 * 4],
+        width: 16,
+        height: 12,
+    };
+    for y in 2..10 {
+        for x in 5..13 {
+            pixels.data[(y * 16 + x) * 4 + 3] = 255;
+        }
+    }
+    pixels.data[3] = 12;
+    assert_eq!(pixels.artwork(), ([5., 2., 8., 8.], false));
+    pixels.data[4 * 16 * 4..7 * 16 * 4].fill(0);
+    assert_eq!(pixels.artwork(), ([5., 2., 8., 8.], true));
 }
 
 #[test]
@@ -640,7 +828,11 @@ fn fractional_icon_edges_tag_width_and_badge_alignment() {
     let line = &pixels[28 * 320..29 * 320];
     let width = line[80..240].iter().filter(|&&p| p >> 24 > 128).count();
     assert!((143..=145).contains(&width), "Claude tag width {width}");
-    assert!(line[23] != 0 && line[79] != 0 && line[81] == 0);
+    let start = line.iter().position(|&p| p != 0).unwrap();
+    assert!(
+        (24..=26).contains(&start) && line[79] != 0 && line[81] == 0,
+        "{start}"
+    );
     assert!(line[267] == 0 && line[271] != 0 && line[311] != 0 && line[313] == 0);
     assert!(
         pixels

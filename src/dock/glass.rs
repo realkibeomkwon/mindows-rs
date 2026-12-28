@@ -18,6 +18,7 @@ const SATURATION: GUID = GUID::from_u128(0x5cb2d9cf_327d_459f_a0ce_40c0b2086bf7)
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct Effect {
     id: GUID,
+    amount: f32,
     source: IGraphicsEffectSource,
 }
 impl IGraphicsEffectSource_Impl for Effect_Impl {}
@@ -46,7 +47,7 @@ impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
     }
     fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
         match index {
-            0 => PropertyValue::CreateSingle(if self.id == BLUR { 4. } else { 1.5 })?.cast(),
+            0 => PropertyValue::CreateSingle(self.amount)?.cast(),
             1 | 2 if self.id == BLUR => PropertyValue::CreateUInt32(1)?.cast(),
             _ => Err(E_INVALIDARG.into()),
         }
@@ -87,7 +88,7 @@ impl Glass {
         );
         enabled != 0
     }
-    pub unsafe fn new() -> Option<Self> {
+    pub unsafe fn new(dpi: f32) -> Option<Self> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             w!("Static"),
@@ -105,7 +106,7 @@ impl Glass {
         if hwnd.is_null() {
             return None;
         }
-        match Self::create(hwnd) {
+        match Self::create(hwnd, dpi) {
             Ok(g) => Some(g),
             Err(error) => {
                 eprintln!("Dock backdrop unavailable: {error}");
@@ -114,7 +115,7 @@ impl Glass {
             }
         }
     }
-    unsafe fn create(hwnd: HWND) -> Result<Self> {
+    unsafe fn create(hwnd: HWND, dpi: f32) -> Result<Self> {
         QUEUE.with(|_| {});
         let compositor = Compositor::new()?;
         let interop: ICompositorDesktopInterop = compositor.cast()?;
@@ -123,11 +124,13 @@ impl Glass {
         let name = HSTRING::from("backdrop");
         let blur: IGraphicsEffectSource = Effect {
             id: BLUR,
+            amount: 10. * dpi,
             source: CompositionEffectSourceParameter::Create(&name)?.cast()?,
         }
         .into();
         let sat: IGraphicsEffect = Effect {
             id: SATURATION,
+            amount: 1.45,
             source: blur,
         }
         .into();
@@ -191,7 +194,7 @@ impl Drop for Glass {
 #[ignore = "requires a Windows composition desktop"]
 fn construct_hidden_backdrop() {
     unsafe {
-        let glass = Glass::new().expect("composition target");
+        let glass = Glass::new(2.).expect("composition target");
         assert_eq!(IsWindowVisible(glass.hwnd), 0);
     }
 }

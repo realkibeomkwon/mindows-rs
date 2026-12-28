@@ -31,9 +31,9 @@ pub(super) unsafe fn mindows(dc: HDC, height: i32) {
         return;
     }
     // MenuBarWindow.xaml uses a 256-unit vector canvas inside an 18 DIP Viewbox.
-    let scale = height as f32 / 28.;
+    let scale = height as f32 / super::HEIGHT as f32;
     GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-    GdipTranslateWorldTransform(g, 18. * scale, 5. * scale, MatrixOrderPrepend);
+    GdipTranslateWorldTransform(g, 18. * scale, 6. * scale, MatrixOrderPrepend);
     let unit = 18. * scale / 256.;
     GdipScaleWorldTransform(g, unit, unit, MatrixOrderPrepend);
     let mut path = null_mut();
@@ -80,9 +80,9 @@ pub(super) unsafe fn status(
     if g.is_null() {
         return;
     }
-    let scale = height as f32 / 28.;
+    let scale = height as f32 / super::HEIGHT as f32;
     GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-    GdipTranslateWorldTransform(g, x as f32, 0., MatrixOrderPrepend);
+    GdipTranslateWorldTransform(g, x as f32, scale, MatrixOrderPrepend);
     GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
     let mut brush = null_mut();
     let mut pen = null_mut();
@@ -394,25 +394,53 @@ fn compact_numbers() {
     assert_eq!(number(&mut s), Some(0.95));
     assert_eq!(number(&mut s), None);
 }
+pub(super) unsafe fn bluetooth(dc: HDC, center: f32, height: i32, fg: u32) {
+    let g = graphics(dc);
+    if g.is_null() {
+        return;
+    }
+    let scale = height as f32 / super::HEIGHT as f32;
+    let points = [
+        (-3.75, 3.),
+        (3.75, -3.25),
+        (0., -6.5),
+        (0., 6.5),
+        (3.75, 3.25),
+        (-3.75, -3.),
+    ]
+    .map(|(x, y)| PointF {
+        X: center + x * scale,
+        Y: height as f32 / 2. + y * scale,
+    });
+    let mut pen = null_mut();
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    GdipCreatePen1(argb(fg), 1.2 * scale, UnitPixel, &mut pen);
+    GdipSetPenLineJoin(pen, LineJoinRound);
+    GdipSetPenStartCap(pen, LineCapRound);
+    GdipSetPenEndCap(pen, LineCapRound);
+    GdipDrawLines(g, pen, points.as_ptr(), points.len() as i32);
+    GdipDeletePen(pen);
+    GdipDeleteGraphics(g);
+}
+
 pub(super) unsafe fn control(dc: HDC, center: f32, height: i32, fg: u32) {
     let g = graphics(dc);
     if g.is_null() {
         return;
     }
-    let scale = height as f32 / 28.;
+    let scale = height as f32 / super::HEIGHT as f32;
     GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias8x8);
-    GdipTranslateWorldTransform(g, center - 6.25 * scale, 7.75 * scale, MatrixOrderPrepend);
+    GdipTranslateWorldTransform(g, center - 6.5 * scale, 8.5 * scale, MatrixOrderPrepend);
     GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
     let (mut path, mut brush) = (null_mut(), null_mut());
     GdipCreatePath(FillModeAlternate, &mut path);
     GdipCreateSolidFill(argb(fg), &mut brush);
-    rounded(path, 0., 0., 12.5, 5.2, 2.6);
-    rounded(path, 1., 1., 10.5, 3.2, 1.6);
-    rounded(path, 1.55, 1.55, 5.05, 2.1, 1.05);
-    rounded(path, 0., 7.3, 12.5, 5.2, 2.6);
-    rounded(path, 5.35, 8.3, 6.15, 3.2, 1.6);
-    rounded(path, 5.9, 8.85, 5.05, 2.1, 1.05);
+    rounded(path, 0., 0., 13., 6., 3.);
+    rounded(path, 1.15, 1.15, 10.7, 3.7, 1.85);
+    rounded(path, 1.7, 1.65, 5., 2.7, 1.35);
+    rounded(path, 0., 7.2, 13., 5.8, 2.9);
+    rounded(path, 6.4, 8.4, 5.55, 3.4, 1.7);
     GdipFillPath(g, brush.cast(), path);
     GdipDeleteBrush(brush.cast());
     GdipDeletePath(path);

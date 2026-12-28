@@ -161,6 +161,30 @@ pub(super) unsafe fn show(owner: HWND, item: Item, p: POINT, right: bool) {
     let mut windows: Vec<HWND> = vec![];
     let mut same = Vec::new();
     let mut overflow = vec![];
+    let shortcuts: &[(&str, u32, u16)] = match item {
+        Item::File => &[
+            ("새로 만들기\tCtrl+N", MOD_CONTROL, VK_N),
+            ("열기...\tCtrl+O", MOD_CONTROL, VK_O),
+            ("저장\tCtrl+S", MOD_CONTROL, VK_S),
+            ("인쇄...\tCtrl+P", MOD_CONTROL, VK_P),
+        ],
+        Item::Edit => &[
+            ("실행 취소\tCtrl+Z", MOD_CONTROL, VK_Z),
+            ("다시 실행\tCtrl+Y", MOD_CONTROL, VK_Y),
+            ("오려두기\tCtrl+X", MOD_CONTROL, VK_X),
+            ("복사하기\tCtrl+C", MOD_CONTROL, VK_C),
+            ("붙여넣기\tCtrl+V", MOD_CONTROL, VK_V),
+            ("모두 선택\tCtrl+A", MOD_CONTROL, VK_A),
+        ],
+        Item::View => &[
+            ("확대\tCtrl++", MOD_CONTROL, VK_OEM_PLUS),
+            ("축소\tCtrl+-", MOD_CONTROL, VK_OEM_MINUS),
+            ("실제 크기\tCtrl+0", MOD_CONTROL, VK_0),
+            ("전체 화면 전환\tF11", 0, VK_F11),
+        ],
+        Item::Help => &[("도움말 보기\tF1", 0, VK_F1)],
+        _ => &[],
+    };
     let mut flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
     if matches!(item, Item::App | Item::Window) && valid {
         EnumWindows(Some(collect), (&mut windows as *mut Vec<HWND>) as isize);
@@ -173,6 +197,11 @@ pub(super) unsafe fn show(owner: HWND, item: Item, p: POINT, right: bool) {
         );
     }
     match item {
+        _ if !right && !shortcuts.is_empty() => {
+            for (i, &(label, _, _)) in shortcuts.iter().enumerate() {
+                add(menu, 60 + i, label, disabled);
+            }
+        }
         Item::Logo => logo(menu, right),
         Item::Space if right => {
             add(menu, 3, "작업 관리자", 0);
@@ -303,6 +332,10 @@ pub(super) unsafe fn show(owner: HWND, item: Item, p: POINT, right: bool) {
     if matches!(id, 30..=53) && !dock::is_app(target) {
         return;
     }
+    // The popup took focus. Let Windows activate the next app on minimize.
+    if matches!(id, 30 | 33) && IsIconic(target) == 0 {
+        SetForegroundWindow(target);
+    }
     match id {
         1 => launch("ms-settings:about", "", false),
         2 => launch("ms-settings:", "", false),
@@ -400,6 +433,14 @@ pub(super) unsafe fn show(owner: HWND, item: Item, p: POINT, right: bool) {
                 }
             }
             focus(target)
+        }
+        60..=69 if valid && dock::is_app(target) => {
+            if let Some(&(_, modifiers, key)) = shortcuts.get(id - 60) {
+                focus(target);
+                if GetForegroundWindow() == target {
+                    actions::keys(modifiers, key);
+                }
+            }
         }
         70..=72 => {
             PowerSetActiveOverlayScheme(MODES[id - 70]);
