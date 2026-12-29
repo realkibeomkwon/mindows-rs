@@ -1,13 +1,15 @@
 ﻿; Build: pwsh -File installer\package.ps1
 
 #define AppExe "Mindows.exe"
-#define AppVersion GetVersionNumbersString("..\target\publish\" + AppExe)
+#define AppVersion GetStringFileInfo("..\target\publish\" + AppExe, "ProductVersion")
 
 [Setup]
 ; Never change AppId: upgrades find the existing install by it.
 AppId={{B2942517-9E3F-4699-89A8-47348B8E3006}
 AppName=Mindows
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
+VersionInfoTextVersion={#AppVersion}
 AppPublisher=Kibeom Kwon
 ; uiAccess only works from a secure location, so this installs to Program Files and needs admin.
 PrivilegesRequired=admin
