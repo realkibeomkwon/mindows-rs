@@ -93,6 +93,8 @@ struct Bar {
 struct TrayMenu {
     pid: u32,
     started: Instant,
+    bar: RECT,
+    right: bool,
     electron: Option<(HWND, POINT)>,
 }
 thread_local! {
@@ -519,7 +521,7 @@ unsafe fn tooltip(h: HWND) {
     SendMessageW(tip, TTM_TRACKACTIVATE, 1, param);
     TIP.replace(Some((tip, buffer)));
 }
-unsafe fn tray_click(id: &str, msg: u32, p: POINT) {
+unsafe fn tray_click(h: HWND, id: &str, msg: u32, p: POINT) {
     if id == VOLUME {
         if msg == WM_LBUTTONDOWN {
             VOLUME_X.set(Some((p.x, Instant::now())));
@@ -535,6 +537,8 @@ unsafe fn tray_click(id: &str, msg: u32, p: POINT) {
                     MENU_OWNER.set(Some(TrayMenu {
                         pid: crate::shell_pid(i.owner),
                         started: Instant::now(),
+                        bar: bounds(h),
+                        right: msg != WM_LBUTTONUP,
                         electron: electron.then(|| (GetForegroundWindow(), p)),
                     }));
                     SetTimer(PRIMARY.get(), 5, 10, None);
@@ -550,31 +554,36 @@ unsafe fn tray_click(id: &str, msg: u32, p: POINT) {
         });
     }
 }
-fn is_chatgpt(path: &str) -> bool {
-    std::path::Path::new(path)
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("ChatGPT.exe"))
+fn opens_on_press(path: &str) -> bool {
+    std::path::Path::new(path).file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("ChatGPT.exe") || name.eq_ignore_ascii_case("Grok Bot.exe")
+    })
 }
 fn watch_tray_menu(path: &str, msg: u32) -> bool {
     match msg {
-        // ChatGPT opens on press and may take focus before the release reaches the bar.
-        WM_RBUTTONDOWN => is_chatgpt(path),
-        WM_RBUTTONUP => !is_chatgpt(path),
+        // A popup opened on press can take focus before the release reaches the bar.
+        WM_RBUTTONDOWN => opens_on_press(path),
+        WM_RBUTTONUP => !opens_on_press(path),
         WM_LBUTTONUP => true,
         _ => false,
     }
 }
 fn uses_electron_menu(path: &str) -> bool {
-    is_chatgpt(path)
+    opens_on_press(path)
         || std::path::Path::new(path)
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case("Signal.exe"))
+}
+fn near_bar(r: RECT, bar: RECT, right: bool) -> bool {
+    let gap = if right { (bar.bottom - bar.top) / 2 } else { 0 };
+    r.top < bar.bottom + gap && r.bottom > bar.top && r.left < bar.right && r.right > bar.left
 }
 fn electron_popup(style: u32, r: RECT, bar: RECT, click: POINT) -> bool {
     style & (WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE) == WS_POPUP
         && r.right - r.left < bar.right - bar.left
         && (r.left..r.right).contains(&click.x)
-        && (r.top..r.bottom).contains(&click.y)
+        && near_bar(r, bar, true)
+        && r.bottom > click.y
 }
 unsafe fn tray_menu(h: HWND) {
     if let Some(request) = MENU_OWNER
@@ -582,7 +591,8 @@ unsafe fn tray_menu(h: HWND) {
         .filter(|m| m.started.elapsed().as_millis() < 500)
     {
         let mut menu = FindWindowW(w!("#32768"), null());
-        if crate::shell_pid(menu) != request.pid || IsWindowVisible(menu) == 0 {
+        let electron = crate::shell_pid(menu) != request.pid || IsWindowVisible(menu) == 0;
+        if electron {
             // Only move a newly opened Electron popup, never the app's main window.
             let Some((previous, click)) = request.electron else {
                 return;
@@ -603,7 +613,7 @@ unsafe fn tray_menu(h: HWND) {
                 || !electron_popup(
                     GetWindowLongW(menu, GWL_STYLE) as u32,
                     bounds(menu),
-                    bounds(h),
+                    request.bar,
                     click,
                 )
             {
@@ -614,13 +624,20 @@ unsafe fn tray_menu(h: HWND) {
             return;
         }
         let r = bounds(menu);
-        let bar = bounds(h);
-        if r.top < bar.bottom && r.bottom > bar.top && r.left < bar.right && r.right > bar.left {
+        let bar = request.bar;
+        let frame = actions::visible_bounds(menu, r);
+        // Chromium includes a 12 DIP transparent shadow inside the popup frame.
+        let top = if electron {
+            r.top + scale(menu, 12)
+        } else {
+            frame.top
+        };
+        if top != bar.bottom && near_bar(frame, bar, request.right) {
             SetWindowPos(
                 menu,
                 null_mut(),
                 r.left,
-                bar.bottom,
+                r.top + (bar.bottom - top),
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -694,17 +711,22 @@ unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
                 SetTimer(h, 4, 500, None);
             }
             if let Some(Item::Tray(id)) = prev {
-                tray_click(&id, WM_MOUSELEAVE, p)
+                tray_click(h, &id, WM_MOUSELEAVE, p)
             }
             draw::render(h);
         }
         if let Item::Tray(id) = item {
-            tray_click(&id, msg, p)
+            tray_click(h, &id, msg, p)
         }
         return;
     }
     KillTimer(h, 4);
     close_tip();
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP)
+        && menu::dismiss_click(h, &hit.item, msg, GetMessageTime() as u32)
+    {
+        return;
+    }
     if msg == WM_LBUTTONDOWN && hit.item.drag().is_some() && GetAsyncKeyState(VK_CONTROL as i32) < 0
     {
         SetCapture(h);
@@ -728,8 +750,8 @@ unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
         return;
     }
     if let Item::Tray(id) = &hit.item {
-        let below = id == VOLUME || (id == BLUETOOTH && msg == WM_RBUTTONUP);
-        tray_click(id, msg, if below { anchor } else { p });
+        let below = id == VOLUME || matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONUP);
+        tray_click(h, id, msg, if below { anchor } else { p });
         return;
     }
     if !matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP) {
@@ -831,12 +853,36 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
     0
 }
 #[test]
-fn chatgpt_tracks_the_menu_before_release() {
-    let app = r"C:\Apps\ChatGPT.exe";
-    assert!(watch_tray_menu(app, WM_RBUTTONDOWN));
-    assert!(!watch_tray_menu(app, WM_RBUTTONUP));
+fn press_menus_are_tracked_before_release() {
+    for app in [r"C:\Apps\ChatGPT.exe", r"C:\Apps\Grok Bot.exe"] {
+        assert!(watch_tray_menu(app, WM_RBUTTONDOWN));
+        assert!(!watch_tray_menu(app, WM_RBUTTONUP));
+        assert!(uses_electron_menu(app));
+    }
     assert!(!watch_tray_menu("Signal.exe", WM_RBUTTONDOWN));
     assert!(watch_tray_menu("Signal.exe", WM_RBUTTONUP));
+}
+#[test]
+fn right_click_menu_can_start_below_secondary_bar() {
+    let bar = RECT {
+        left: -1920,
+        top: 100,
+        right: 0,
+        bottom: 140,
+    };
+    let click = POINT { x: -150, y: 140 };
+    let mut menu = RECT {
+        left: -300,
+        top: 146,
+        right: -50,
+        bottom: 400,
+    };
+    assert!(electron_popup(WS_POPUP, menu, bar, click));
+    assert!(!near_bar(menu, bar, false));
+    menu.top = 110;
+    assert!(near_bar(menu, bar, true));
+    menu.top = 240;
+    assert!(!electron_popup(WS_POPUP, menu, bar, click));
 }
 #[test]
 fn electron_popup_excludes_main_window_and_unrelated_clicks() {

@@ -149,6 +149,46 @@ unsafe fn battery(menu: HMENU) {
     add(menu, 0, "", 0);
     add(menu, 73, "배터리 설정...", 0);
 }
+
+thread_local! {
+    static DISMISSED: Cell<Option<(HWND, Item, Option<u32>)>> = const { Cell::new(None) };
+}
+
+pub(super) fn dismiss_click(owner: HWND, item: &Item, msg: u32, time: u32) -> bool {
+    let Some((bar, closed, pending)) = DISMISSED.take() else {
+        return false;
+    };
+    if bar == owner && closed == *item {
+        if msg == WM_LBUTTONUP {
+            return true;
+        }
+        if pending == Some(time) {
+            DISMISSED.set(Some((bar, closed, None)));
+        }
+    }
+    false
+}
+
+#[test]
+fn only_the_click_that_closed_the_same_menu_is_consumed() {
+    let h = null_mut();
+    for down in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK] {
+        DISMISSED.set(Some((h, Item::App, Some(10))));
+        assert!(!dismiss_click(h, &Item::App, down, 10));
+        assert!(dismiss_click(h, &Item::App, WM_LBUTTONUP, 11));
+        assert!(!dismiss_click(h, &Item::App, down, 12));
+        assert!(!dismiss_click(h, &Item::App, WM_LBUTTONUP, 13));
+    }
+    DISMISSED.set(Some((h, Item::File, Some(20))));
+    assert!(!dismiss_click(h, &Item::Edit, WM_LBUTTONDOWN, 20));
+    assert!(!dismiss_click(h, &Item::Edit, WM_LBUTTONUP, 21));
+    DISMISSED.set(Some((h, Item::File, None)));
+    assert!(dismiss_click(h, &Item::File, WM_LBUTTONUP, 22));
+    DISMISSED.set(Some((h, Item::File, Some(30))));
+    assert!(!dismiss_click(h, &Item::File, WM_LBUTTONDOWN, 31));
+    assert!(!dismiss_click(h, &Item::File, WM_LBUTTONUP, 32));
+}
+
 pub(super) unsafe fn show(owner: HWND, item: Item, p: POINT, right: bool) {
     let menu = CreatePopupMenu();
     if menu.is_null() {
@@ -327,6 +367,21 @@ pub(super) unsafe fn show(owner: HWND, item: Item, p: POINT, right: bool) {
     let id = crate::popup::track(menu, flags, p.x, p.y, owner) as usize;
     PostMessageW(owner, WM_NULL, 0, 0);
     if id == 0 {
+        // TrackPopupMenu can leave the dismissing press queued for the bar.
+        if !right {
+            let mut press = MSG::default();
+            let queued = PeekMessageW(
+                &mut press,
+                owner,
+                WM_LBUTTONDOWN,
+                WM_LBUTTONDBLCLK,
+                PM_NOREMOVE,
+            ) != 0
+                && matches!(press.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
+            if queued || GetKeyState(VK_LBUTTON as i32) < 0 {
+                DISMISSED.set(Some((owner, item, queued.then_some(press.time))));
+            }
+        }
         return;
     }
     if matches!(id, 30..=53) && !dock::is_app(target) {
@@ -463,8 +518,8 @@ pub(super) unsafe fn show(owner: HWND, item: Item, p: POINT, right: bool) {
                     }
                     return;
                 }
-                tray_click(key, WM_LBUTTONDOWN, p);
-                tray_click(key, WM_LBUTTONUP, p)
+                tray_click(owner, key, WM_LBUTTONDOWN, p);
+                tray_click(owner, key, WM_LBUTTONUP, p)
             } else if let Some(&h) = same.get(id - 100) {
                 focus(h)
             }
