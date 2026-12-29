@@ -9,6 +9,7 @@ pub(super) struct Cache {
     surface: Surface,
     fonts: [Font; 4],
     state: u64,
+    price: Option<(String, u32)>,
     hover: Item,
 }
 
@@ -284,6 +285,9 @@ pub(super) unsafe fn render(h: HWND) {
     let r = bounds(h);
     let (width, height) = (r.right - r.left, r.bottom - r.top);
     let scale = height as f32 / HEIGHT as f32;
+    let price = ticker::price();
+    let price_changed = previous.as_ref().is_none_or(|c| c.price != price);
+    let dirty = |item: &Item| *item == Item::Clock || (price_changed && *item == Item::Ticker);
     let (s, fonts, cached) = match previous {
         Some(c) if c.width == width && c.height == height => {
             (c.surface, c.fonts, (c.hover == hover).then_some(c.state))
@@ -315,7 +319,6 @@ pub(super) unsafe fn render(h: HWND) {
         _ => (0xf5f5f5, 0x2b2b2b),
     };
     let [regular, bold, menu_font, latin] = &fonts;
-    let measure = |dc, s: &str| regular.width(dc, &s.encode_utf16().collect::<Vec<_>>());
     let draw_text = |dc, x, w, height, s: &str, c| {
         // Fractional slot edges can leave GDI+ just short of the measured width.
         regular.draw(
@@ -342,7 +345,6 @@ pub(super) unsafe fn render(h: HWND) {
     let (volume, waves) = system::volume();
     let sound = volume.map(|v| format!("{v}%")).unwrap_or_default();
     let network = system::network();
-    let price = ticker::price();
     let primary = h == PRIMARY.get();
     let mut overflow = Vec::new();
     let mut state = DefaultHasher::new();
@@ -362,17 +364,29 @@ pub(super) unsafe fn render(h: HWND) {
         .hash(&mut state);
     let mut partial = false;
     crate::with_tray(|icons, usage| {
-        let order = list(&cfg, "TrayOrder");
-        let hidden = list(&cfg, "HiddenTrayIcons");
-        let providers = list(&cfg, "UsageOrder");
-        let mut tray = icons
-            .iter()
-            .filter(|i| i.listed())
-            .map(|i| i.key())
-            .chain([VOLUME.to_owned()])
-            .filter(|id| !hidden.iter().any(|s| config::saved_as(id, s)))
-            .collect::<Vec<_>>();
-        tray.sort_by_cached_key(|id| order.iter().position(|s| config::pinned_as(id, s)));
+        let entries = |key: &str| {
+            cfg[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+        };
+        let order = entries("TrayOrder");
+        let hidden = entries("HiddenTrayIcons");
+        let providers = entries("UsageOrder");
+        let mut tray = if primary {
+            icons
+                .iter()
+                .filter(|i| i.listed())
+                .map(|i| i.key())
+                .chain([VOLUME])
+                .filter(|id| !hidden.clone().any(|s| config::saved_as(id, s)))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        tray.sort_by_cached_key(|id| order.clone().position(|s| config::pinned_as(id, s)));
         let max = cfg["MaxTrayIcons"].as_u64().unwrap_or_default() as usize;
         if max != 0 {
             overflow.extend(tray.drain(..tray.len().saturating_sub(max)))
@@ -384,14 +398,10 @@ pub(super) unsafe fn render(h: HWND) {
         };
         visible.hash(&mut state);
         let mut users = visible.iter().collect::<Vec<_>>();
-        if !primary {
-            tray.clear();
-            overflow.clear();
-        }
         users.sort_by_key(|item| {
             providers
-                .iter()
-                .position(|s| s == &item.id)
+                .clone()
+                .position(|s| s == item.id)
                 .unwrap_or(usize::MAX)
         });
         // Round shared edges only once so fractional DPI does not shift the entire tray.
@@ -428,8 +438,9 @@ pub(super) unsafe fn render(h: HWND) {
         for u in users.iter().rev() {
             add(Item::Usage(u.id.clone()), 41., advance(&u.left));
         }
+        let label_width = price.as_ref().map_or(0., |_| advance("BTC/USDT "));
         if let Some((p, _)) = &price {
-            add(Item::Ticker, 18., advance("BTC/USDT ") + advance(p));
+            add(Item::Ticker, 18., label_width + advance(p));
         }
         if !overflow.is_empty() {
             add(Item::Overflow, 30., 0.);
@@ -504,7 +515,7 @@ pub(super) unsafe fn render(h: HWND) {
             }
             for e in &hits {
                 if partial {
-                    if !matches!(e.item, Item::Ticker | Item::Clock) {
+                    if !dirty(&e.item) {
                         continue;
                     }
                     FillRect(
@@ -573,7 +584,7 @@ pub(super) unsafe fn render(h: HWND) {
                     Item::Overflow => draw_text(dc, x, w, height, "•••", fg),
                     Item::Ticker => {
                         if let Some((p, c)) = &price {
-                            let n = measure(dc, "BTC/USDT ");
+                            let n = label_width.ceil() as i32;
                             draw_text(dc, x + d(9), n, height, "BTC/USDT ", fg);
                             draw_text(
                                 dc,
@@ -681,18 +692,23 @@ pub(super) unsafe fn render(h: HWND) {
     GdiFlush();
     let n = (width * height) as usize;
     let (dark, white) = std::slice::from_raw_parts_mut(s.bits, 2 * n).split_at_mut(n);
+    let composite = |pixels: &mut [u32]| {
+        if transparent {
+            shade_bar(pixels);
+        } else if !light {
+            for px in pixels {
+                let matte = (255 - (*px >> 24).max(1)) * (bg & 255) / 255;
+                *px = 0xff000000 | ((*px & 0xffffff).saturating_add(matte * 0x10101));
+            }
+        }
+    };
     if partial {
-        for hit in hits
-            .iter()
-            .filter(|e| matches!(e.item, Item::Ticker | Item::Clock))
-        {
+        for hit in hits.iter().filter(|e| dirty(&e.item)) {
             for row in (0..n).step_by(width as usize) {
                 let range = row + hit.left.max(0) as usize..row + hit.right.max(0) as usize;
                 let pixels = &mut dark[range.clone()];
                 recover_alpha(pixels, &white[range], light);
-                if transparent {
-                    shade_bar(pixels);
-                }
+                composite(pixels);
             }
         }
     } else {
@@ -733,15 +749,7 @@ pub(super) unsafe fn render(h: HWND) {
                 }
             }
         }
-        if transparent {
-            shade_bar(dark);
-        }
-    }
-    if !light && !transparent {
-        for px in dark {
-            let matte = (255 - (*px >> 24).max(1)) * (bg & 255) / 255;
-            *px = 0xff000000 | ((*px & 0xffffff).saturating_add(matte * 0x10101));
-        }
+        composite(dark);
     }
     BARS.with_borrow_mut(|b| {
         if let Some(bar) = b.iter_mut().find(|b| b.h == h) {
@@ -752,6 +760,7 @@ pub(super) unsafe fn render(h: HWND) {
                 surface: s,
                 fonts,
                 state: state.finish(),
+                price,
                 hover,
             });
             bar.overflow = overflow

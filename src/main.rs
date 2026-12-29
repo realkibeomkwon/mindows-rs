@@ -507,7 +507,7 @@ unsafe fn session(explorer: HWND, pid: u32, created: u32) -> io::Result<bool> {
                             cfg[field]
                                 .as_array()?
                                 .iter()
-                                .position(|s| s.as_str().is_some_and(|v| compare(&key, v)))
+                                .position(|s| s.as_str().is_some_and(|v| compare(key, v)))
                         };
                         eprintln!(
                             "{name} listed={} tip_empty={} order={:?} hidden={:?}",

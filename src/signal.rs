@@ -1,4 +1,5 @@
 use crate::icons::{owner_path, pixels};
+use serde::Deserialize;
 use std::{
     env,
     fs::File,
@@ -34,6 +35,33 @@ pub fn upgrade(owner: HWND, icon: HICON) -> Option<HICON> {
     CACHE.with(|cache| cache.get_or_init(|| load(&path)).as_ref()?.upgrade(icon))
 }
 
+// Skip unrelated ASAR entries instead of allocating the entire directory tree.
+fn tray_files(bytes: &[u8]) -> Option<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Directory<T> {
+        files: T,
+    }
+    #[derive(Deserialize)]
+    struct Root {
+        images: Directory<Images>,
+    }
+    #[derive(Deserialize)]
+    struct Images {
+        #[serde(rename = "tray-icons")]
+        tray_icons: Directory<serde_json::Value>,
+    }
+    let index: Directory<Root> = serde_json::from_str(std::str::from_utf8(bytes).ok()?).ok()?;
+    Some(index.files.images.files.tray_icons.files)
+}
+
+#[test]
+fn tray_files_skip_unrelated_entries_and_require_the_real_path() {
+    let bytes = br#"{"files":{"other":{"files":{"x":1}},"images":{"files":{"tray-icons":{"files":{"base":{}}}}}}}"#;
+    assert_eq!(tray_files(bytes), Some(serde_json::json!({"base":{}})));
+    assert!(tray_files(&bytes[..bytes.len() - 1]).is_none());
+    assert!(tray_files(br#"{"files":{"tray-icons":{"files":{}}}}"#).is_none());
+}
+
 // ASAR stores a length-prefixed JSON index and offsets relative to its end.
 fn read_icons(path: &Path) -> Option<Vec<Pair>> {
     let mut file = File::open(path).ok()?;
@@ -47,8 +75,8 @@ fn read_icons(path: &Path) -> Option<Vec<Pair>> {
     }
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes).ok()?;
-    let index: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let icons = &index["files"]["images"]["files"]["tray-icons"]["files"];
+    let icons = tray_files(&bytes)?;
+    drop(bytes);
     let mut pairs = Vec::new();
     for badge in ["", "1", "2", "3", "4", "5", "6", "7", "8", "9", "9+"] {
         let (folder, suffix) = if badge.is_empty() {

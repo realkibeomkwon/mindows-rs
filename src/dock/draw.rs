@@ -219,6 +219,7 @@ type Loaded = (String, Option<(Pixels, [f32; 4], bool)>, bool);
 pub struct Images {
     requests: Sender<(String, String, usize)>,
     results: Receiver<Loaded>,
+    changed: bool,
     cache: HashMap<String, Image>,
     search: [Image; 2],
     light: bool,
@@ -230,38 +231,42 @@ impl Images {
         let (tx, results) = channel();
         std::thread::spawn(move || {
             use windows::Win32::System::Com::*;
-            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            while let Result::Ok((key, exe, owner)) = rx.recv() {
-                let pixels = extract(&key).or_else(|| {
-                    if exe.is_empty() || exe == key {
-                        None
-                    } else {
-                        extract(&exe)
+            while let Result::Ok(first) = rx.recv() {
+                // Release the shell apartment between batches while the worker is idle.
+                let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                for (key, exe, owner) in std::iter::once(first).chain(rx.try_iter()) {
+                    let pixels = extract(&key).or_else(|| {
+                        if exe.is_empty() || exe == key {
+                            None
+                        } else {
+                            extract(&exe)
+                        }
+                    });
+                    let native = key == TRASH
+                        || filename(&key) == "explorer.exe"
+                        || filename(&exe) == "explorer.exe"
+                        || std::path::Path::new(&key).is_dir();
+                    let pixels = pixels.map(|mut pixels| {
+                        let (bounds, sparse) = pixels.artwork();
+                        if !native && !sparse {
+                            pixels.round_corners(bounds);
+                        }
+                        (pixels, bounds, sparse)
+                    });
+                    if tx.send((key, pixels, native)).is_err() {
+                        break;
                     }
-                });
-                let native = key == TRASH
-                    || filename(&key) == "explorer.exe"
-                    || filename(&exe) == "explorer.exe"
-                    || std::path::Path::new(&key).is_dir();
-                let pixels = pixels.map(|mut pixels| {
-                    let (bounds, sparse) = pixels.artwork();
-                    if !native && !sparse {
-                        pixels.round_corners(bounds);
-                    }
-                    (pixels, bounds, sparse)
-                });
-                if tx.send((key, pixels, native)).is_err() {
-                    break;
+                    PostMessageW(owner as HWND, LOADED, 0, 0);
                 }
-                PostMessageW(owner as HWND, LOADED, 0, 0);
-            }
-            if com.is_ok() {
-                CoUninitialize();
+                if com.is_ok() {
+                    CoUninitialize();
+                }
             }
         });
         Self {
             requests,
             results,
+            changed: false,
             cache: HashMap::new(),
             search: [Image(null_mut(), None), Image(null_mut(), None)],
             light: !crate::shell::light(),
@@ -276,8 +281,8 @@ impl Images {
         }
     }
     pub unsafe fn update(&mut self, slots: &[Slot], light: bool, owner: HWND) -> bool {
-        let mut changed = self.light != light;
-        if changed {
+        if self.light != light {
+            self.changed = true;
             self.light = light;
             let root = std::env::var("WINDIR").unwrap_or_default();
             let folder = r"SystemApps\MicrosoftWindows.Client.Core_cw5n1h2txyewy\StartMenu\Assets\SearchIcons";
@@ -316,6 +321,10 @@ impl Images {
                     .send((s.key.clone(), s.exe.clone(), owner as usize));
             }
         }
+        self.collect_loaded();
+        std::mem::take(&mut self.changed)
+    }
+    pub(super) unsafe fn collect_loaded(&mut self) {
         while let Result::Ok((key, pixels, native)) = self.results.try_recv() {
             if let (Some(entry), Some((pixels, bounds, sparse))) =
                 (self.cache.get_mut(&key), pixels)
@@ -331,11 +340,10 @@ impl Images {
                 ) == 0
                 {
                     *entry = Image(img.cast(), Some(pixels)).styled(native, bounds, sparse);
-                    changed = true;
+                    self.changed = true;
                 }
             }
         }
-        changed
     }
     pub unsafe fn draw(&self, g: *mut GpGraphics, key: &str, active: bool, [x, y, n]: [f32; 3]) {
         let img = if key == SEARCH {
@@ -479,12 +487,18 @@ fn dib(width: i32, height: i32) -> BITMAPINFO {
         ..Default::default()
     }
 }
-pub unsafe fn layer(hwnd: HWND, pos: POINT, w: i32, h: i32, paint: impl FnOnce(*mut GpGraphics)) {
+pub unsafe fn layer(
+    hwnd: HWND,
+    pos: POINT,
+    w: i32,
+    h: i32,
+    paint: impl FnOnce(*mut GpGraphics),
+) -> bool {
     if w <= 0 || h <= 0 {
         if *TEST_UI {
             eprintln!("dock {hwnd:?} invalid layer {w}x{h}");
         }
-        return;
+        return false;
     }
     let mut painted = false;
     let dc = CreateCompatibleDC(null_mut());
@@ -535,6 +549,7 @@ pub unsafe fn layer(hwnd: HWND, pos: POINT, w: i32, h: i32, paint: impl FnOnce(*
             pos.x, pos.y
         );
     }
+    painted
 }
 
 unsafe fn rounded_path([x, y, w, h]: [f32; 4], r: f32) -> *mut GpPath {
@@ -682,6 +697,36 @@ pub unsafe fn label(g: *mut GpGraphics, text: &str, cx: f32, top: f32, height: f
     GdipDeleteStringFormat(fmt);
     GdipDeleteFont(font);
     GdipDeleteFontFamily(family);
+}
+
+#[test]
+fn loaded_icons_shrink_before_the_next_layout_and_trigger_one_redraw() {
+    let _gdi = crate::icons::GdiPlus::start().unwrap();
+    unsafe {
+        let mut images = Images::new();
+        let (tx, rx) = channel();
+        images.results = rx;
+        let slots = [Slot::new("app", "App")];
+        images.cache.insert("app".into(), Image(null_mut(), None));
+        let pixels = Pixels {
+            data: vec![255; 256 * 256 * 4],
+            width: 256,
+            height: 256,
+        };
+        tx.send((
+            "app".into(),
+            Some((pixels, [0., 0., 256., 256.], false)),
+            false,
+        ))
+        .unwrap();
+        images.collect_loaded();
+        assert_eq!(
+            images.cache["app"].1.as_ref().unwrap().data.len(),
+            128 * 128 * 4
+        );
+        assert!(images.update(&slots, images.light, null_mut()));
+        assert!(!images.update(&slots, images.light, null_mut()));
+    }
 }
 
 #[test]

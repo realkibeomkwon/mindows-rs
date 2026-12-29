@@ -3,11 +3,11 @@ use std::{
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 struct State {
-    data: Value,
+    data: Arc<Value>,
     path: Option<PathBuf>,
     original: Option<Vec<u8>>,
 }
@@ -210,20 +210,20 @@ pub fn init(read_only: bool) {
         path = None;
     }
     *STATE.lock().unwrap() = Some(State {
-        data,
+        data: Arc::new(data),
         path,
         original,
     });
 }
 
-pub fn get() -> Value {
+pub fn get() -> Arc<Value> {
     let mut data = STATE
         .lock()
         .unwrap()
         .as_ref()
-        .map_or_else(defaults, |s| s.data.clone());
+        .map_or_else(|| Arc::new(defaults()), |s| s.data.clone());
     if let Some(size) = PREVIEW_SIZE.get() {
-        data["DockIconSize"] = json!(size);
+        Arc::make_mut(&mut data)["DockIconSize"] = json!(size);
     }
     data
 }
@@ -270,7 +270,7 @@ fn change(update: impl FnOnce(&mut Value)) {
     let mut guard = STATE.lock().unwrap();
     let Some(state) = guard.as_mut() else { return };
     let mut data = state.data.clone();
-    update(&mut data);
+    update(Arc::make_mut(&mut data));
     if let Some(path) = &state.path {
         if let Err(e) = save(path, &data, &mut state.original) {
             drop(guard);
@@ -443,6 +443,19 @@ pub fn shortcut(list: &str, index: usize, key: &str, mask: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dock_preview_isolated_from_other_snapshots() {
+        let before = get();
+        let original = before["DockIconSize"].clone();
+        let size = if original == 64 { 72 } else { 64 };
+        PREVIEW_SIZE.set(Some(size));
+        let preview = get();
+        PREVIEW_SIZE.set(None);
+        assert_eq!(preview["DockIconSize"], size);
+        assert_eq!(before["DockIconSize"], original);
+        assert_eq!(get()["DockIconSize"], original);
+    }
+
     #[test]
     fn compatibility() {
         let mut d = normalize(

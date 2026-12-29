@@ -61,7 +61,7 @@ pub fn tray_items() -> Vec<(String, String)> {
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.eq_ignore_ascii_case("explorer"))
                 .unwrap_or(&i.tip);
-            items.push((i.key(), name.to_string()));
+            items.push((i.key().to_owned(), name.to_string()));
         }
         items
     })

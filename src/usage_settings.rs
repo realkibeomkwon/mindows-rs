@@ -109,7 +109,7 @@ impl State {
             Action::Login(_) => p.installed && start(i, true),
             Action::Refresh(_) => p.available && start(i, false),
             Action::Period(_, period) => {
-                let mut periods = config::get()["UsagePeriods"].take();
+                let mut periods = config::get()["UsagePeriods"].clone();
                 periods[&p.id] = json!(match period {
                     Period::Auto => "auto",
                     Period::FiveHour => "5h",

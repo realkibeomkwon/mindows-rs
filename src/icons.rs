@@ -74,6 +74,7 @@ unsafe fn upscale(dc: HDC, x: i32, y: i32, size: i32, src: i32, pixels: *const u
 #[derive(Default)]
 pub struct Icon {
     pub owner: HWND,
+    key: std::cell::OnceCell<String>,
     path: String,
     id: u32,
     guid: u128,
@@ -112,6 +113,7 @@ pub fn update(icons: &mut Vec<Icon>, r: Request) -> bool {
                 guid,
                 tip: String::new(),
                 path: String::new(),
+                key: Default::default(),
                 ..Default::default()
             });
             icons.last_mut().unwrap()
@@ -128,6 +130,9 @@ pub fn update(icons: &mut Vec<Icon>, r: Request) -> bool {
         (NIM_SETFOCUS, Some(_)) => return true,
         _ => return false,
     };
+    if r.op == NIM_ADD || (i.guid == 0 && r.flags & NIF_TIP != 0 && i.tip != r.tip) {
+        i.key.take();
+    }
     if r.op == NIM_ADD {
         i.version = 0;
         if !owner.is_null() {
@@ -310,7 +315,10 @@ impl Icon {
     pub fn path(&self) -> &str {
         &self.path
     }
-    pub fn key(&self) -> String {
+    pub fn key(&self) -> &str {
+        self.key.get_or_init(|| self.format_key())
+    }
+    fn format_key(&self) -> String {
         if self.guid == 0 {
             return format!("{}:{}:{}", self.path, self.id, self.tip);
         }
@@ -505,6 +513,7 @@ fn upscales_an_edge_without_stair_steps() {
             image,
             tip: String::new(),
             path: String::new(),
+            key: Default::default(),
             native_size: native_size(image),
             ..Default::default()
         };
@@ -540,6 +549,7 @@ fn downsamples_one_pixel_stripes_without_aliasing() {
             image,
             tip: String::new(),
             path: String::new(),
+            key: Default::default(),
             native_size: native_size(image),
             ..Default::default()
         };
@@ -560,8 +570,26 @@ fn identifier_uses_windows_guid_byte_order() {
     let mut icon = Icon::default();
     icon.guid = 0x9c5b7db61ce4c182422923e37820ae73;
     assert_eq!(icon.key(), "7820ae73-23e3-4229-82c1-e41cb67d5b9c");
-    icon.guid = 0;
+    let mut icon = Icon::default();
     icon.id = 151;
     icon.tip = "한글".to_owned();
     assert_eq!(icon.key(), ":151:한글");
+    let mut icons = vec![icon];
+    assert!(update(
+        &mut icons,
+        Request {
+            op: NIM_MODIFY,
+            hwnd: 0,
+            id: 151,
+            flags: NIF_TIP,
+            tip: "변경".into(),
+            callback: 0,
+            icon: 0,
+            state: 0,
+            mask: 0,
+            version: 0,
+            guid: 0,
+        }
+    ));
+    assert_eq!(icons[0].key(), ":151:변경");
 }

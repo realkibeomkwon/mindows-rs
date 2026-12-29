@@ -92,6 +92,7 @@ struct Dock {
     ghost: HWND,
     tag: HWND,
     tag_index: Option<usize>,
+    tag_content: Option<(String, i32, f32, bool)>,
     bounce: Option<(String, Instant)>,
     returning: Option<(String, [f32; 3], Instant)>,
     search: bool,
@@ -482,7 +483,26 @@ impl Dock {
                 self.hwnd, pos.x, pos.y
             );
         }
-        draw::layer(self.tag, pos, width, (31. * self.dpi).ceil() as i32, |g| {
+        if self.tag_index == Some(i)
+            && self
+                .tag_content
+                .as_ref()
+                .is_some_and(|(name, w, dpi, light)| {
+                    name == text && *w == width && *dpi == self.dpi && *light == self.light
+                })
+            && SetWindowPos(
+                self.tag,
+                null_mut(),
+                pos.x,
+                pos.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ) != 0
+        {
+            return;
+        }
+        let painted = draw::layer(self.tag, pos, width, (31. * self.dpi).ceil() as i32, |g| {
             draw::label(
                 g,
                 text,
@@ -492,6 +512,7 @@ impl Dock {
                 self.light,
             );
         });
+        self.tag_content = painted.then(|| (text.clone(), width, self.dpi, self.light));
         if self.tag_index.is_none() {
             ShowWindow(self.tag, SW_SHOWNOACTIVATE);
         }
@@ -790,6 +811,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         };
         match msg {
             LOADED => {
+                // Discard full-size source bitmaps immediately, but batch layout and painting.
+                docks.images.collect_loaded();
                 SetTimer(hwnd, FLUSH, 30, None);
             }
             WM_TIMER if wp == FLUSH => {
@@ -905,6 +928,36 @@ fn edge_entry_and_leave_settle_at_the_configured_slide_endpoints() {
     d.advance();
     assert_eq!(d.slide, 1.);
     assert!(d.sliding.is_none());
+}
+
+#[test]
+fn tooltip_moves_and_resizes_when_the_title_changes() {
+    unsafe {
+        let _g = crate::icons::GdiPlus::start().unwrap();
+        let mut d = Dock::default();
+        (d.width, d.base, d.dpi) = (2000, 108., 2.25);
+        d.pos = POINT {
+            x: -20000,
+            y: -20000,
+        };
+        d.pointer = Some((120., 120.));
+        d.boxes.push([100., 100., 108.]);
+        let mut slots = [Slot::new("app", "A")];
+        let rect = |h| {
+            let mut r = RECT::default();
+            assert_ne!(GetWindowRect(h, &mut r), 0);
+            (r.left, r.right - r.left)
+        };
+        d.update_tag(&slots);
+        let (x, width) = rect(d.tag);
+        d.boxes[0][0] += 10.;
+        d.update_tag(&slots);
+        assert_eq!(rect(d.tag), (x + 10, width));
+        slots[0].name = "Longer title".into();
+        d.update_tag(&slots);
+        assert!(rect(d.tag).1 > width);
+        DestroyWindow(d.tag);
+    }
 }
 
 #[test]

@@ -223,7 +223,7 @@ fn shortcut_uses_printed_keys_in_modifier_order() {
     assert_eq!(describe(&sc), "Ctrl+Alt+/");
 }
 unsafe fn corner_menu(h: HWND, index: usize, mut p: POINT) {
-    let mut corners = config::get()["HotCorners"].take();
+    let mut corners = config::get()["HotCorners"].clone();
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
