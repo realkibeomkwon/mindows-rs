@@ -820,25 +820,6 @@ pub(super) unsafe fn render(h: HWND) {
             *px = 0xff000000 | ((*px & 0xffffff).saturating_add(matte * 0x10101));
         }
     }
-    let blend = BLENDFUNCTION {
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA as _,
-        ..Default::default()
-    };
-    UpdateLayeredWindow(
-        h,
-        null_mut(),
-        null(),
-        &SIZE {
-            cx: width,
-            cy: height,
-        },
-        dc,
-        &POINT::default(),
-        0,
-        &blend,
-        ULW_ALPHA,
-    );
     BARS.with_borrow_mut(|b| {
         if let Some(bar) = b.iter_mut().find(|b| b.h == h) {
             bar.hits = hits;
@@ -853,6 +834,117 @@ pub(super) unsafe fn render(h: HWND) {
             bar.overflow = overflow
         }
     });
+    animate(h, false);
+}
+
+fn slide_pixels(src: &[u32], dst: &mut [u32], width: i32, hits: &[Hit], drag: &Drag) {
+    dst.copy_from_slice(src);
+    for (item, _) in &drag.positions {
+        if let Some(hit) = hits.iter().find(|e| e.item == *item) {
+            let left = hit.left.clamp(0, width) as usize;
+            let right = hit.right.clamp(0, width) as usize;
+            for row in dst.chunks_exact_mut(width as usize) {
+                let background = row[width as usize - 1];
+                row[left..right].fill(background);
+            }
+        }
+    }
+    for (item, x) in &drag.positions {
+        let Some(hit) = hits.iter().find(|e| e.item == *item) else {
+            continue;
+        };
+        let x = x.round() as i32;
+        let begin = 0.max(-hit.left).max(-x);
+        let end = (hit.right - hit.left).min(width - hit.left).min(width - x);
+        if begin >= end {
+            continue;
+        }
+        let a = (hit.left + begin) as usize;
+        let b = (x + begin) as usize;
+        let n = (end - begin) as usize;
+        for row in (0..src.len()).step_by(width as usize) {
+            dst[row + b..row + b + n].copy_from_slice(&src[row + a..row + a + n]);
+        }
+    }
+}
+
+#[test]
+fn drag_slides_unequal_slots_without_changing_the_cached_bar() {
+    let mut hits = Vec::new();
+    hit(&mut hits, 0, 2, Item::Tray("a".into()));
+    hit(&mut hits, 2, 5, Item::Tray("b".into()));
+    hit(&mut hits, 5, 7, Item::Usage("c".into()));
+    let src = [1, 1, 2, 2, 2, 3, 3, 0];
+    let mut dst = [0; 8];
+    let mut drag = Drag::new(&hits[0], 1, &hits);
+    drag.pointer = Some(4);
+    assert!(drag.step(&hits, 1., true));
+    slide_pixels(&src, &mut dst, 8, &hits, &drag);
+    assert_eq!(dst, [0, 2, 2, 1, 1, 3, 3, 0]);
+    for _ in 0..20 {
+        drag.step(&hits, 1., true);
+    }
+    slide_pixels(&src, &mut dst, 8, &hits, &drag);
+    assert_eq!(dst, [2, 2, 2, 1, 1, 3, 3, 0]);
+    drag.pointer = None;
+    for _ in 0..20 {
+        drag.step(&hits, 1., true);
+    }
+    assert!(!drag.step(&hits, 1., false));
+    slide_pixels(&src, &mut dst, 8, &hits, &drag);
+    assert_eq!(dst, src);
+}
+
+pub(super) unsafe fn animate(h: HWND, tick: bool) {
+    let Some((dc, width, height, y)) = BARS.with_borrow_mut(|bars| {
+        let bar = bars.iter_mut().find(|b| b.h == h)?;
+        let cache = bar.cache.as_ref()?;
+        let (width, height) = (cache.width, cache.height);
+        let mut y = 0;
+        if let Some(drag) = &mut bar.drag {
+            let mut moving = drag.step(&bar.hits, height as f32 / HEIGHT as f32, tick);
+            if moving != drag.moving {
+                if moving {
+                    moving = SetTimer(h, SLIDE, 16, None) != 0;
+                } else {
+                    KillTimer(h, SLIDE);
+                }
+                drag.moving = moving;
+            }
+            if moving || drag.pointer.is_some() {
+                // Alpha recovery is complete. Reuse the white matte without changing the cache.
+                let n = (width * height) as usize;
+                let pixels = std::slice::from_raw_parts_mut(cache.surface.bits, 2 * n);
+                let (src, dst) = pixels.split_at_mut(n);
+                slide_pixels(src, dst, width, &bar.hits, drag);
+                y = height;
+            } else {
+                bar.drag = None;
+            }
+        }
+        Some((cache.surface.dc, width, height, y))
+    }) else {
+        return;
+    };
+    let blend = BLENDFUNCTION {
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as _,
+        ..Default::default()
+    };
+    UpdateLayeredWindow(
+        h,
+        null_mut(),
+        null(),
+        &SIZE {
+            cx: width,
+            cy: height,
+        },
+        dc,
+        &POINT { x: 0, y },
+        0,
+        &blend,
+        ULW_ALPHA,
+    );
 }
 fn recover_alpha(dark: &mut [u32], white: &[u32], light: bool) {
     for (v, w) in dark.iter_mut().zip(white) {
@@ -1071,6 +1163,7 @@ fn menu_hit_regions_follow_rendered_width() {
                     hover: Item::Space,
                     reserve: false,
                     cache: None,
+                    drag: None,
                 })
             });
             render(h);

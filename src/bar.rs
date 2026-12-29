@@ -80,6 +80,70 @@ struct Hit {
     right: i32,
     item: Item,
 }
+impl Hit {
+    fn before_center(&self, x: i32) -> bool {
+        x < (self.left + self.right) / 2
+    }
+}
+const SLIDE: usize = 6;
+struct Drag {
+    item: Item,
+    grab: i32,
+    pointer: Option<i32>,
+    positions: Vec<(Item, f32)>,
+    moving: bool,
+}
+impl Drag {
+    fn new(hit: &Hit, x: i32, hits: &[Hit]) -> Self {
+        let key = hit.item.drag().unwrap().0;
+        let mut positions: Vec<_> = hits
+            .iter()
+            .filter(|e| e.item.drag().is_some_and(|(k, _)| k == key))
+            .map(|e| (e.item.clone(), e.left as f32))
+            .collect();
+        // The grabbed icon is composited last when crossing its neighbors.
+        positions.sort_by_key(|(item, _)| *item == hit.item);
+        Self {
+            item: hit.item.clone(),
+            grab: x - hit.left,
+            pointer: Some(x),
+            positions,
+            moving: false,
+        }
+    }
+    fn step(&mut self, hits: &[Hit], dpi: f32, tick: bool) -> bool {
+        let from = hits.iter().find(|h| h.item == self.item);
+        let mut moving = false;
+        for (item, left) in &mut self.positions {
+            let Some(hit) = hits.iter().find(|h| h.item == *item) else {
+                continue;
+            };
+            let mut target = hit.left;
+            if let (Some(x), Some(source)) = (self.pointer, from) {
+                if *item == self.item {
+                    *left = (x - self.grab) as f32;
+                    continue;
+                }
+                let width = source.right - source.left;
+                if hit.left < source.left && hit.before_center(x) {
+                    target += width;
+                } else if hit.left > source.left && !hit.before_center(x) {
+                    target -= width;
+                }
+            }
+            let target = target as f32;
+            if tick {
+                *left = target + (*left - target) * 0.7;
+            }
+            if (*left - target).abs() < 0.25 * dpi {
+                *left = target;
+            } else {
+                moving = true;
+            }
+        }
+        moving
+    }
+}
 struct Bar {
     h: HWND,
     monitor: HMONITOR,
@@ -88,6 +152,7 @@ struct Bar {
     hover: Item,
     reserve: bool,
     cache: Option<draw::Cache>,
+    drag: Option<Drag>,
 }
 #[derive(Clone, Copy)]
 struct TrayMenu {
@@ -106,7 +171,6 @@ thread_local! {
     static NAME:RefCell<String>=RefCell::new("Mindows".to_owned());
     static MENUS:RefCell<Vec<Item>>=RefCell::new(app_menus(null_mut()));
     static IME:Cell<&'static str>=const{Cell::new("")};
-    static DRAG:RefCell<Option<Item>>=const{RefCell::new(None)};
     static TIP:RefCell<Option<(HWND,Vec<u16>)>>=const{RefCell::new(None)};
     static VOLUME_X:Cell<Option<(i32,Instant)>>=const{Cell::new(None)};
 }
@@ -194,6 +258,7 @@ unsafe extern "system" fn create(mon: HMONITOR, _: HDC, r: *mut RECT, reserve: L
             hover: Item::Space,
             reserve,
             cache: None,
+            drag: None,
         })
     });
     position(h);
@@ -434,7 +499,7 @@ fn reorder(h: HWND, from: Item, x: i32) {
                 if k != key {
                     continue;
                 }
-                if x < (hit.left + hit.right) / 2 && id != s && next.is_none() {
+                if hit.before_center(x) && id != s && next.is_none() {
                     next = Some(s.to_owned())
                 }
                 shown.push(s.to_owned());
@@ -647,6 +712,15 @@ unsafe fn tray_menu(h: HWND) {
     KillTimer(h, 5);
     MENU_OWNER.take();
 }
+fn end_drag(h: HWND) -> Option<Item> {
+    BARS.with_borrow_mut(|bars| {
+        let bar = bars.iter_mut().find(|b| b.h == h)?;
+        let drag = bar.drag.as_mut()?;
+        drag.pointer.take()?;
+        bar.hover = Item::Space;
+        Some(drag.item.clone())
+    })
+}
 unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
     // Mouse messages can wait in the queue while the pointer moves to another icon.
     let mut p = POINT {
@@ -679,7 +753,16 @@ unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
         y: rect.bottom,
     };
     if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE {
-        if DRAG.with_borrow(Option::is_some) {
+        let dragging = BARS.with_borrow_mut(|bars| {
+            let drag = bars.iter_mut().find(|b| b.h == h)?.drag.as_mut()?;
+            let pointer = drag.pointer.as_mut()?;
+            if msg == WM_MOUSEMOVE {
+                *pointer = x;
+            }
+            Some(())
+        });
+        if dragging.is_some() {
+            draw::animate(h, false);
             return;
         }
         let mut track = TRACKMOUSEEVENT {
@@ -730,11 +813,20 @@ unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
     if msg == WM_LBUTTONDOWN && hit.item.drag().is_some() && GetAsyncKeyState(VK_CONTROL as i32) < 0
     {
         SetCapture(h);
-        DRAG.replace(Some(hit.item));
+        if GetCapture() == h {
+            BARS.with_borrow_mut(|bars| {
+                if let Some(bar) = bars.iter_mut().find(|b| b.h == h) {
+                    KillTimer(h, SLIDE);
+                    bar.hover = hit.item.clone();
+                    bar.drag = Some(Drag::new(&hit, x, &bar.hits));
+                }
+            });
+            draw::render(h);
+        }
         return;
     }
     if msg == WM_LBUTTONUP {
-        if let Some(from) = DRAG.take() {
+        if let Some(from) = end_drag(h) {
             ReleaseCapture();
             reorder(h, from, x);
             refresh();
@@ -816,6 +908,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
                 refresh()
             }
         }
+        WM_TIMER if wp == SLIDE => draw::animate(h, true),
         WM_TIMER if wp == 5 => tray_menu(h),
         WM_TIMER if wp == 4 => {
             KillTimer(h, 4);
@@ -844,7 +937,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
             SetTimer(h, 3, 100, None);
         }
         WM_CAPTURECHANGED => {
-            DRAG.take();
+            if end_drag(h).is_some() {
+                draw::render(h);
+            }
         }
         WM_MOUSEMOVE..=WM_MOUSEWHEEL | WM_MOUSELEAVE => dispatch(h, m, wp, lp),
         WM_CLOSE => shell::quit(),
