@@ -449,6 +449,7 @@ unsafe fn paint(panel: &Panel, h: HWND, dc: HDC, light: bool) {
     let color = match p.id.as_str() {
         "claude" => 0x5777d9,
         "codex" => 0x7fa310,
+        "gemini" | "agy" => 0xd0570b,
         "opencode" | "grok" if !light => fg,
         "opencode" => 0x101013,
         "grok" => 0,
@@ -641,12 +642,19 @@ fn popup_rows_and_actions() {
         let dc = CreateCompatibleDC(screen);
         let bmp = CreateCompatibleBitmap(screen, scale(h, WIDTH), scale(h, 300));
         let old = SelectObject(dc, bmp);
-        PANEL.with_borrow(|p| {
-            let panel = p.as_ref().unwrap();
+        PANEL.with_borrow_mut(|p| {
+            let panel = p.as_mut().unwrap();
             paint(panel, h, dc, true);
             let sample = |x| GetPixel(dc, scale(h, x), scale(h, 100));
             assert_eq!(sample(200), 0x7fa310);
             assert_eq!(sample(280), 0xd8d8d8);
+            for id in ["gemini", "agy"] {
+                panel.provider.id = id.into();
+                for light in [true, false] {
+                    paint(panel, h, dc, light);
+                    assert_eq!(sample(200), 0xd0570b, "{id} light={light}");
+                }
+            }
         });
         SelectObject(dc, old);
         DeleteObject(bmp);
