@@ -416,11 +416,11 @@ pub(super) unsafe fn render(h: HWND) {
             0.,
         );
         if !IME.get().is_empty() {
-            add(Item::Ime, 36., 0.);
+            add(Item::Ime, 39., 0.);
         }
         for id in tray.into_iter().rev() {
             if id == VOLUME {
-                add(Item::Tray(id), 42.4, advance(&sound));
+                add(Item::Tray(id), 43., advance(&sound));
             } else {
                 add(Item::Tray(id), 36., 0.);
             }
@@ -545,7 +545,8 @@ pub(super) unsafe fn render(h: HWND) {
                     );
                 }
                 let (x, w) = (e.left, e.right - e.left);
-                let center = x + w / 2;
+                let center = x as f32 + w as f32 / 2.;
+                let mut backdrop = matte;
                 if e.item == hover && e.item != Item::Ticker {
                     let shade = if light { 31 } else { DARK_HOVER_ALPHA };
                     let c = if light {
@@ -553,6 +554,7 @@ pub(super) unsafe fn render(h: HWND) {
                     } else {
                         (matte & 255) * (255 - shade) / 255 + shade
                     };
+                    backdrop = c * 0x10101;
                     rounded(
                         dc,
                         RECT {
@@ -562,7 +564,7 @@ pub(super) unsafe fn render(h: HWND) {
                             bottom: height - d(3),
                         },
                         d(5),
-                        c * 0x10101,
+                        backdrop,
                     );
                 }
                 match &e.item {
@@ -620,8 +622,9 @@ pub(super) unsafe fn render(h: HWND) {
                         }
                     }
                     Item::Tray(id) if id == VOLUME => {
-                        logo::status(dc, x + d(9), height, fg, matte, Some(waves), true);
-                        draw_text(dc, x + d(33), w - d(42), height, &sound, fg);
+                        let speaker = x as f32 + 19.5 * scale;
+                        logo::status(dc, speaker, height, fg, backdrop, waves, true);
+                        draw_text(dc, x + d(33), w - d(43), height, &sound, fg);
                     }
                     Item::Tray(id) if id == BLUETOOTH => {
                         logo::bluetooth(dc, x as f32 + w as f32 / 2., height, fg);
@@ -674,19 +677,7 @@ pub(super) unsafe fn render(h: HWND) {
                         }
                     }
                     Item::Ime => {
-                        let half = (10.25 * scale).round() as i32;
-                        let offset = (0.7 * scale).round() as i32;
-                        rounded(
-                            dc,
-                            RECT {
-                                left: center - half,
-                                right: center + half,
-                                top: (6. * scale).round() as i32,
-                                bottom: (24. * scale).round() as i32,
-                            },
-                            (3. * scale).round() as i32,
-                            fg,
-                        );
+                        logo::input_source(dc, center, height, fg);
                         let font = if IME.get() == "A" { latin } else { menu_font };
                         font.draw(
                             dc,
@@ -694,58 +685,26 @@ pub(super) unsafe fn render(h: HWND) {
                             RECT {
                                 left: x,
                                 right: x + w,
-                                top: offset,
-                                bottom: height + offset,
+                                top: 0,
+                                bottom: height,
                             },
-                            matte,
+                            backdrop,
                             gp::StringAlignmentCenter,
                         );
                     }
-                    Item::Network => logo::status(dc, x + d(10), height, fg, matte, network, false),
+                    Item::Network => logo::status(dc, center, height, fg, backdrop, network, false),
                     Item::Control => logo::control(dc, control_center, height, fg),
                     Item::Battery => {
-                        let ac = power.ACLineStatus == 1;
-                        let percent = power.BatteryLifePercent as i32;
-                        let box_at = |l: f32, t: f32, r: f32, b: f32, radius: f32, c| {
-                            rounded(
-                                dc,
-                                RECT {
-                                    left: x + ((10. + l) * scale).round() as i32,
-                                    right: x + ((10. + r) * scale).round() as i32,
-                                    top: ((t + 1.) * scale).round() as i32,
-                                    bottom: ((b + 1.) * scale).round() as i32,
-                                },
-                                (radius * scale).round() as i32,
-                                c,
-                            )
-                        };
-                        box_at(0., 8.5, 23., 19.5, 3., fg);
-                        box_at(1., 9.5, 22., 18.5, 2., matte);
-                        box_at(
-                            24.,
-                            12.,
-                            25.5,
-                            16.,
-                            1.,
-                            ((fg & 255) * 6 + (matte & 255) * 4) / 10 * 0x10101,
+                        logo::battery(
+                            dc,
+                            x + d(10),
+                            height,
+                            fg,
+                            backdrop,
+                            power.BatteryLifePercent,
+                            power.BatteryFlag & 8 != 0
+                                || power.ACLineStatus == 1 && power.BatteryLifePercent == 100,
                         );
-                        box_at(
-                            2.5,
-                            11.,
-                            2.5 + 18. * percent as f32 / 100.,
-                            17.,
-                            1.5,
-                            if ac {
-                                0x32cd32
-                            } else if percent <= 20 {
-                                0x0045ff
-                            } else {
-                                fg
-                            },
-                        );
-                        if power.BatteryFlag & 8 != 0 || ac && percent == 100 {
-                            logo::bolt(dc, x + d(17), (height - d(17)) / 2, d(9), d(17), scale)
-                        }
                         draw_text(dc, x + d(42), w - d(52), height, &level, fg);
                     }
                     _ => {}
@@ -1118,13 +1077,35 @@ fn control_and_text_preserve_fractional_centers() {
     }
 }
 #[test]
+fn charging_bolt_cuts_through_the_battery_case() {
+    unsafe {
+        let _g = crate::icons::GdiPlus::start().unwrap();
+        for scale in [1, 2, 4] {
+            let (w, h) = (40 * scale, 30 * scale);
+            let s = Surface::new(w, h * 2).unwrap();
+            for (row, charging) in [false, true].into_iter().enumerate() {
+                SetViewportOrgEx(s.dc, 0, row as i32 * h, null_mut());
+                PatBlt(s.dc, 0, 0, w, h, BLACKNESS);
+                logo::battery(s.dc, 10 * scale, h, 0xffffff, 0, 24, charging);
+            }
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts(s.bits, (w * h * 2) as usize);
+            let at = |x, y| pixels[((y * w + x) * scale) as usize] & 255;
+            assert!(at(21, 15) < 32 && at(21, 45) > 160);
+            assert!(at(21, 9) > 160 && at(21, 39) < 80);
+            assert!(at(15, 45) > 160 && at(28, 45) < 32);
+        }
+    }
+}
+
+#[test]
 fn status_uses_second_matte() {
     unsafe {
         let _g = crate::icons::GdiPlus::start().unwrap();
         let s = Surface::new(40, 56).unwrap();
         PatBlt(s.dc, 0, 0, 40, 56, BLACKNESS);
         SetViewportOrgEx(s.dc, 0, 28, null_mut());
-        logo::status(s.dc, 3, 28, 0xffffff, 0, Some(3), true);
+        logo::status(s.dc, 13., 28, 0xffffff, 0, Some(3), true);
         GdiFlush();
         let (first, second) = std::slice::from_raw_parts(s.bits, 40 * 56).split_at(40 * 28);
         assert!(first.iter().all(|v| v & 0xffffff == 0));

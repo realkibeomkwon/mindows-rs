@@ -162,14 +162,19 @@ pub unsafe fn refresh() -> bool {
     GLYPHS.replace(next) != next || previous != LEVEL.get()
 }
 
-pub fn volume() -> (Option<u8>, u8) {
+pub fn online() -> bool {
+    GLYPHS.get()[0] != 0xf384
+}
+
+pub fn volume() -> (Option<u8>, Option<u8>) {
     (
         LEVEL.get(),
         match GLYPHS.get()[1] {
-            0xe993 => 1,
-            0xe994 => 2,
-            0xe995 => 3,
-            _ => 0,
+            0xe74f => None,
+            0xe993 => Some(1),
+            0xe994 => Some(2),
+            0xe995 => Some(3),
+            _ => Some(0),
         },
     )
 }
@@ -331,6 +336,11 @@ fn volume_steps_and_thresholds() {
     assert_eq!(volume_glyph(0.34, false), 0xe994);
     assert_eq!(volume_glyph(0.67, false), 0xe995);
     assert_eq!(volume_glyph(0.67, true), 0xe74f);
+    let previous = GLYPHS.replace([0, volume_glyph(0., true)]);
+    assert_eq!(volume().1, None);
+    GLYPHS.set([0, volume_glyph(0., false)]);
+    assert_eq!(volume().1, Some(0));
+    GLYPHS.set(previous);
 }
 
 #[test]

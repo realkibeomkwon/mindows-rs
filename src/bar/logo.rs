@@ -69,7 +69,7 @@ pub(super) unsafe fn mindows(dc: HDC, height: i32) {
 
 pub(super) unsafe fn status(
     dc: HDC,
-    x: i32,
+    center: f32,
     height: i32,
     fg: u32,
     bg: u32,
@@ -82,7 +82,7 @@ pub(super) unsafe fn status(
     }
     let scale = height as f32 / super::HEIGHT as f32;
     GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-    GdipTranslateWorldTransform(g, x as f32, scale, MatrixOrderPrepend);
+    GdipTranslateWorldTransform(g, center, height as f32 / 2., MatrixOrderPrepend);
     GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
     let mut brush = null_mut();
     let mut pen = null_mut();
@@ -90,11 +90,17 @@ pub(super) unsafe fn status(
     GdipCreatePen1(argb(fg), 1.6, UnitWorld, &mut pen);
     GdipSetPenStartCap(pen, LineCapRound);
     GdipSetPenEndCap(pen, LineCapRound);
-    if let Some(bars) = bars {
+    if volume || bars.is_some() {
+        let (sx, sy, mid) = if volume {
+            (0.96, 1., 10.9)
+        } else {
+            (0.76, 0.76, 10.5)
+        };
+        GdipScaleWorldTransform(g, sx, sy, MatrixOrderPrepend);
+        GdipTranslateWorldTransform(g, -mid, -7.5, MatrixOrderPrepend);
         let mut path = null_mut();
         GdipCreatePath(FillModeAlternate, &mut path);
-        GdipSetPenLineJoin(pen, LineJoinRound);
-        let stroke = |data: &str, width: f32, fill: bool, active: bool| {
+        let draw = |data: &str, width: f32, active: bool| {
             GdipResetPath(path);
             if path_data(data, path).is_none() {
                 return;
@@ -104,59 +110,63 @@ pub(super) unsafe fn status(
             } else {
                 ((fg & 255) * 3 + (bg & 255) * 7) / 10 * 0x10101
             };
-            if fill {
+            if width == 0. {
                 GdipSetSolidFillColor(brush, argb(c));
                 GdipFillPath(g, brush.cast(), path);
+            } else {
+                GdipSetPenColor(pen, argb(c));
+                GdipSetPenWidth(pen, width);
+                GdipDrawPath(g, pen, path);
             }
-            GdipSetPenColor(pen, argb(c));
-            GdipSetPenWidth(pen, width);
-            GdipDrawPath(g, pen, path);
         };
         if volume {
-            GdipTranslateWorldTransform(g, 0., 7.8, MatrixOrderPrepend);
-            GdipScaleWorldTransform(g, 18.4 / 17.5, 12.4 / 12.5, MatrixOrderPrepend);
-            stroke(
-                "M.35 3.7 L2.9 3.7 7.45 .35 7.45 12.15 2.9 8.8 .35 8.8 Z",
-                0.7,
+            if bars.is_none() {
+                GdipTranslateWorldTransform(g, 3., 0., MatrixOrderPrepend);
+            }
+            draw(
+                "M.3 5.6 C.3 4.8 .7 4.4 1.5 4.4 L4.25 4.4 7.6 1.3
+                 C8.5 .5 9.55 .8 9.55 2 L9.55 13 C9.55 14.2 8.5 14.5 7.6 13.7
+                 L4.25 10.6 1.5 10.6 C.7 10.6 .3 10.2 .3 9.4 Z",
+                0.,
                 true,
-                true,
             );
-            stroke(
-                "M10.07 3.36 A5.45 5.45 0 0 1 10.07 9.14",
-                1.3,
-                false,
-                bars >= 1,
-            );
-            stroke(
-                "M12.83 1.64 A8.7 8.7 0 0 1 12.83 10.86",
-                1.3,
-                false,
-                bars >= 2,
-            );
-            stroke("M15.4 .6 A11.9 11.9 0 0 1 15.4 11.9", 1.3, false, bars >= 3);
+            if let Some(waves) = bars {
+                draw("M12 4.8 C13.4 6.3 13.4 8.7 12 10.2", 1.55, waves >= 1);
+                draw("M15.3 2.8 C17.4 5.3 17.4 9.7 15.3 12.2", 1.55, waves >= 2);
+                draw("M18.3 1 C21.4 4.6 21.4 10.4 18.3 14", 1.55, waves >= 3);
+            } else {
+                GdipSetPenColor(pen, argb(bg));
+                GdipSetPenWidth(pen, 3.2);
+                GdipDrawLine(g, pen, 1., 0.9, 14.2, 14.1);
+                draw("M1 .9 L14.2 14.1", 1.6, true);
+            }
         } else {
-            GdipTranslateWorldTransform(g, 0., 8.25, MatrixOrderPrepend);
-            stroke(
-                "M7.75 10.9 L6.09 9.24 A2.35 2.35 0 0 1 9.41 9.24 Z",
-                0.8,
-                true,
-                bars >= 1,
+            let signal = bars.unwrap_or_default();
+            draw(
+                "M.45 4.35 C5.6 -1.3 15.4 -1.3 20.55 4.35
+                 C20.8 4.6 20.8 4.9 20.55 5.15 L19.35 6.35
+                 C19.15 6.55 18.95 6.55 18.75 6.3 C14.5 1.6 6.5 1.6 2.25 6.3
+                 C2.05 6.55 1.85 6.55 1.65 6.35 L.45 5.15 C.2 4.9 .2 4.6 .45 4.35 Z",
+                0.,
+                signal >= 3,
             );
-            stroke(
-                "M3.75 6.55 A5.65 5.65 0 0 1 11.75 6.55",
-                2.15,
-                false,
-                bars >= 2,
+            draw(
+                "M4 8 C7.15 4.35 13.85 4.35 17 8 C17.2 8.25 17.2 8.5 17 8.7
+                 L15.7 10 C15.5 10.2 15.3 10.2 15.1 9.95 C12.9 7.3 8.1 7.3 5.9 9.95
+                 C5.7 10.2 5.5 10.2 5.3 10 L4 8.7 C3.8 8.5 3.8 8.25 4 8 Z",
+                0.,
+                signal >= 2,
             );
-            stroke(
-                "M1.05 3.8 A9.55 9.55 0 0 1 14.45 3.8",
-                2.15,
-                false,
-                bars >= 3,
+            draw(
+                "M7.7 11.6 C9 10 12 10 13.3 11.6 C13.55 11.9 13.55 12.15 13.3 12.4
+                 L11 14.7 C10.7 15 10.3 15 10 14.7 L7.7 12.4 C7.45 12.15 7.45 11.9 7.7 11.6 Z",
+                0.,
+                signal >= 1,
             );
         }
         GdipDeletePath(path);
     } else {
+        GdipTranslateWorldTransform(g, -9.25, -14., MatrixOrderPrepend);
         for x in [5.75, 9.25, 12.75] {
             GdipFillEllipse(g, brush.cast(), x - 1., 13., 2., 2.);
         }
@@ -461,6 +471,56 @@ pub(super) unsafe fn control(dc: HDC, center: f32, height: i32, fg: u32) {
     GdipDeletePath(path);
     GdipDeleteGraphics(g);
 }
+pub(super) unsafe fn battery(
+    dc: HDC,
+    x: i32,
+    height: i32,
+    fg: u32,
+    backdrop: u32,
+    percent: u8,
+    charging: bool,
+) {
+    let g = graphics(dc);
+    if g.is_null() {
+        return;
+    }
+    let scale = height as f32 / super::HEIGHT as f32;
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias8x8);
+    GdipTranslateWorldTransform(g, x as f32, 9. * scale, MatrixOrderPrepend);
+    GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
+    let (mut path, mut brush) = (null_mut(), null_mut());
+    GdipCreatePath(FillModeAlternate, &mut path);
+    GdipCreateSolidFill(argb(fg), &mut brush);
+    rounded(path, 0., 0., 23., 12., 3.25);
+    rounded(path, 1.5, 1.5, 20., 9., 1.75);
+    rounded(path, 23.75, 4., 2., 4., 1.);
+    GdipFillPath(g, brush.cast(), path);
+    if percent > 0 {
+        GdipResetPath(path);
+        let width = (17.5 * percent as f32 / 100.).max(1.);
+        rounded(path, 2.75, 2.75, width, 6.5, 1.5_f32.min(width / 2.));
+        if !charging && percent <= 20 {
+            GdipSetSolidFillColor(brush, 0xffff4500);
+        }
+        GdipFillPath(g, brush.cast(), path);
+    }
+    if charging {
+        GdipResetPath(path);
+        path_data("M13.25 -.75 L8 5.5 H11 L9.75 12.75 L15.75 5 H12.5 Z", path);
+        // Erase both the case and the charge behind the bolt on each matte.
+        let mut pen = null_mut();
+        GdipCreatePen1(argb(backdrop), 2.5, UnitWorld, &mut pen);
+        GdipSetPenLineJoin(pen, LineJoinRound);
+        GdipDrawPath(g, pen, path);
+        GdipFillPath(g, brush.cast(), path);
+        GdipDeletePen(pen);
+    }
+    GdipDeleteBrush(brush.cast());
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
 pub(super) unsafe fn bolt(dc: HDC, x: i32, y: i32, width: i32, height: i32, scale: f32) {
     let g = graphics(dc);
     if g.is_null() {
@@ -487,5 +547,24 @@ pub(super) unsafe fn bolt(dc: HDC, x: i32, y: i32, width: i32, height: i32, scal
     GdipDrawPolygon(g, pen, points.as_ptr(), 6);
     GdipDeleteBrush(brush.cast());
     GdipDeletePen(pen);
+    GdipDeleteGraphics(g);
+}
+
+pub(super) unsafe fn input_source(dc: HDC, center: f32, height: i32, fg: u32) {
+    let g = graphics(dc);
+    if g.is_null() {
+        return;
+    }
+    let scale = height as f32 / super::HEIGHT as f32;
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    GdipTranslateWorldTransform(g, center, height as f32 / 2., MatrixOrderPrepend);
+    GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
+    let (mut path, mut brush) = (null_mut(), null_mut());
+    GdipCreatePath(FillModeAlternate, &mut path);
+    rounded(path, -10.25, -7.5, 20.5, 15., 2.7);
+    GdipCreateSolidFill(argb(fg), &mut brush);
+    GdipFillPath(g, brush.cast(), path);
+    GdipDeleteBrush(brush.cast());
+    GdipDeletePath(path);
     GdipDeleteGraphics(g);
 }
