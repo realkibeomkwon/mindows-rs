@@ -436,7 +436,7 @@ pub(super) unsafe fn render(h: HWND) {
         }
         hits.reverse();
         let app = d(45);
-        // GDI+ omits pair kerning. Keep WPF's advance for the following button.
+        // GDI+ omits pair kerning. Use the kerned width for the app button.
         thread_local! {
             static TITLE: RefCell<(String, i32, f32)> = const { RefCell::new((String::new(), 0, 0.)) };
         }
@@ -457,36 +457,10 @@ pub(super) unsafe fn render(h: HWND) {
         });
         let app_end = 65. * scale + kerned;
         let correction = (kerned - advance).round() as i32;
-        let span = |item: &Item| {
-            18.5 * scale
-                + menu_font.advance(
-                    dc,
-                    &item.label().unwrap().encode_utf16().collect::<Vec<_>>(),
-                )
-        };
-        let window = span(&Item::Window);
-        let mut edge = app_end.min(right - window);
+        let edge = app_end.min(right).round() as i32;
         hit(&mut hits, d(9), app, Item::Logo);
-        if edge.round() as i32 > app {
-            hit(&mut hits, app, edge.round() as i32, Item::App);
-            MENUS.with_borrow(|menus| {
-                let mut reserve = window;
-                for item in menus {
-                    if *item == Item::Window {
-                        reserve = 0.;
-                    }
-                    let next = edge + span(item);
-                    if (next + reserve).round() <= right.round() {
-                        hit(
-                            &mut hits,
-                            edge.round() as i32,
-                            next.round() as i32,
-                            item.clone(),
-                        );
-                        edge = next;
-                    }
-                }
-            });
+        if edge > app {
+            hit(&mut hits, app, edge, Item::App);
         }
         let same_layout = BARS.with_borrow(|bars| bars.iter().any(|b| b.h == h && b.hits == hits));
         partial = same_layout && cached == Some(state.finish());
@@ -581,21 +555,11 @@ pub(super) unsafe fn render(h: HWND) {
                         fg,
                         gp::StringAlignmentCenter,
                     ),
-                    item if item.label().is_some() || *item == Item::Clock => {
+                    Item::Clock => {
                         // Preserve fractional centers and avoid grid fitting mixed Hangul and digits.
-                        let (font, label, mid, dy) = if e.item == Item::Clock {
-                            (regular, time.as_str(), clock_center, -scale)
-                        } else {
-                            (
-                                menu_font,
-                                item.label().unwrap(),
-                                x as f32 + w as f32 / 2.,
-                                -1.5 * scale,
-                            )
-                        };
-                        font.draw_outline(
+                        regular.draw_outline(
                             dc,
-                            &label.encode_utf16().collect::<Vec<_>>(),
+                            &time.encode_utf16().collect::<Vec<_>>(),
                             RECT {
                                 left: x - d(1),
                                 right: x + w + d(1),
@@ -603,7 +567,7 @@ pub(super) unsafe fn render(h: HWND) {
                                 bottom: height,
                             },
                             fg,
-                            (mid - x as f32 - w as f32 / 2., dy),
+                            (clock_center - x as f32 - w as f32 / 2., -scale),
                         );
                     }
                     Item::Overflow => draw_text(dc, x, w, height, "•••", fg),
@@ -1118,7 +1082,6 @@ fn menu_hit_regions_follow_rendered_width() {
     unsafe {
         let _g = crate::icons::GdiPlus::start().unwrap();
         NAME.replace("Tategoshi Wallet".into());
-        MENUS.with_borrow_mut(|items| items.insert(3, Item::Native("지갑".into(), 'w')));
         for width in [1920, 1100] {
             let h = CreateWindowExW(
                 WS_EX_LAYERED,
@@ -1156,15 +1119,12 @@ fn menu_hit_regions_follow_rendered_width() {
                 .hits
                 .windows(2)
                 .all(|pair| pair[0].right <= pair[1].left));
-            assert!(bar.hits.iter().any(|e| e.item == Item::Window));
+            assert_eq!(bar.hits[0].item, Item::Logo);
+            let app = &bar.hits[1];
+            assert_eq!(app.item, Item::App);
+            assert!(app.right > app.left);
             if width == 1920 {
-                assert_eq!(
-                    bar.hits
-                        .iter()
-                        .filter_map(|e| e.item.label())
-                        .collect::<Vec<_>>(),
-                    ["파일", "편집", "보기", "지갑", "윈도우", "도움말"]
-                );
+                assert!(bar.hits[2].left > app.right);
             }
         }
     }

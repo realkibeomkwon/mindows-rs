@@ -36,12 +36,6 @@ const HEIGHT: i32 = 30;
 enum Item {
     Logo,
     App,
-    File,
-    Edit,
-    View,
-    Native(String, char),
-    Window,
-    Help,
     Clock,
     Control,
     Battery,
@@ -54,18 +48,6 @@ enum Item {
     Space,
 }
 impl Item {
-    fn label(&self) -> Option<&str> {
-        Some(match self {
-            Self::File => "파일",
-            Self::Edit => "편집",
-            Self::View => "보기",
-            Self::Native(label, _) => label,
-            Self::Window => "윈도우",
-            Self::Help => "도움말",
-            _ => return None,
-        })
-    }
-
     fn drag(&self) -> Option<(&'static str, &str)> {
         match self {
             Self::Tray(s) => Some(("TrayOrder", s)),
@@ -169,7 +151,6 @@ thread_local! {
     static PRIMARY:Cell<HWND>=const{Cell::new(null_mut())};
     static MENU_OWNER:Cell<Option<TrayMenu>>=const{Cell::new(None)};
     static NAME:RefCell<String>=RefCell::new("Mindows".to_owned());
-    static MENUS:RefCell<Vec<Item>>=RefCell::new(app_menus(null_mut()));
     static IME:Cell<&'static str>=const{Cell::new("")};
     static TIP:RefCell<Option<(HWND,Vec<u16>)>>=const{RefCell::new(None)};
     static VOLUME_X:Cell<Option<(i32,Instant)>>=const{Cell::new(None)};
@@ -330,66 +311,14 @@ pub unsafe fn stop() {
     }
     UnregisterClassW(CLASS, GetModuleHandleW(null()));
 }
-fn native_label(text: &str) -> Option<(String, char)> {
-    let (before, after) = text.split_once('&')?;
-    let key = after.chars().next()?.to_ascii_lowercase();
-    if !key.is_ascii_alphanumeric() {
-        return None;
-    }
-    let label = if before.ends_with('(') && after.len() == 2 && after.ends_with(')') {
-        before[..before.len() - 1].trim().to_owned()
-    } else {
-        format!("{before}{after}")
-    };
-    (!label.is_empty()).then_some((label, key))
-}
-
-#[test]
-fn menu_mnemonics() {
-    assert_eq!(native_label("지갑(&W)"), Some(("지갑".into(), 'w')));
-    assert_eq!(native_label("&Tools"), Some(("Tools".into(), 't')));
-    assert_eq!(native_label("A && B"), None);
-}
-
-fn app_menus(h: HWND) -> Vec<Item> {
-    let mut items = vec![Item::File, Item::Edit, Item::View];
-    if !h.is_null() {
-        unsafe {
-            let menu = GetMenu(h);
-            for i in 0..GetMenuItemCount(menu).min(32) {
-                let mut buf = [0; 128];
-                let n = GetMenuStringW(menu, i as u32, buf.as_mut_ptr(), 128, MF_BYPOSITION);
-                if GetSubMenu(menu, i).is_null()
-                    || GetMenuState(menu, i as u32, MF_BYPOSITION) & (MF_DISABLED | MF_GRAYED) != 0
-                {
-                    continue;
-                }
-                if let Some((label, key)) =
-                    native_label(&String::from_utf16_lossy(&buf[..n as usize]))
-                {
-                    match label.to_lowercase().as_str() {
-                        "파일" | "file" | "편집" | "edit" | "보기" | "view" | "window" | "창"
-                        | "윈도우" | "help" | "도움말" => (),
-                        _ => items.push(Item::Native(label, key)),
-                    }
-                }
-            }
-        }
-    }
-    items.extend([Item::Window, Item::Help]);
-    items
-}
-
 pub unsafe fn refresh() {
     let fg = GetForegroundWindow();
     if fg != FG.get() && !fg.is_null() && IsIconic(fg) == 0 && dock::is_app(fg) {
         FG.set(fg);
         NAME.replace(dock::app_name(fg));
-        MENUS.replace(app_menus(fg));
     } else if !FG.get().is_null() && (IsIconic(FG.get()) != 0 || IsWindowVisible(FG.get()) == 0) {
         FG.set(null_mut());
         NAME.replace("Mindows".to_owned());
-        MENUS.replace(app_menus(null_mut()));
     }
     ticker::enable(config::get()["ShowBtcTicker"].as_bool().unwrap_or(true));
     for h in BARS.with_borrow(|bars| bars.iter().map(|b| b.h).collect::<Vec<_>>()) {
@@ -852,13 +781,6 @@ unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
     if msg == WM_LBUTTONUP {
         match &hit.item {
             Item::Clock => return actions::keys(MOD_WIN, b'N' as u16),
-            Item::Native(_, key) => {
-                let target = FG.get();
-                if target == GetForegroundWindow() && dock::is_app(target) {
-                    PostMessageW(target, WM_SYSCOMMAND, SC_KEYMENU as usize, *key as isize);
-                }
-                return;
-            }
             Item::Control => {
                 VOLUME_X.set(None);
                 return actions::keys(MOD_WIN, b'A' as u16);
