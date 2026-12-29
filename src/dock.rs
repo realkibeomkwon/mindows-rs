@@ -38,6 +38,12 @@ fn wide(s: &str) -> Vec<u16> {
 fn filename(s: &str) -> String {
     s.rsplit('\\').next().unwrap_or(s).to_ascii_lowercase()
 }
+pub(crate) fn is_shell_host(path: &str) -> bool {
+    matches!(
+        filename(path).as_str(),
+        "searchhost.exe" | "startmenuexperiencehost.exe" | "shellexperiencehost.exe"
+    )
+}
 
 #[derive(Clone, Default, PartialEq)]
 struct Slot {
@@ -933,4 +939,15 @@ fn pointer_keeps_its_position_as_icons_grow() {
     d.layout(&items);
     assert_eq!(d.boxes[1][2], 231.);
     assert!((d.boxes[1][0] + 115.5 - 500.).abs() < 0.01);
+}
+
+#[test]
+fn shell_hosts_match_only_the_executable_name() {
+    assert!(is_shell_host(
+        r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe"
+    ));
+    assert!(is_shell_host("SearchHost.exe"));
+    assert!(is_shell_host("StartMenuExperienceHost.exe"));
+    assert!(!is_shell_host(r"C:\Windows\explorer.exe"));
+    assert!(!is_shell_host(r"C:\ShellExperienceHost.exe\app.exe"));
 }

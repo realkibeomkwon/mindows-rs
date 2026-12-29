@@ -26,6 +26,10 @@ use windows_sys::Win32::{
 };
 
 pub unsafe fn is_app(h: HWND) -> bool {
+    is_candidate(h) && !resolve(h).is_some_and(|app| is_shell_host(&app.exe))
+}
+
+unsafe fn is_candidate(h: HWND) -> bool {
     if IsWindowVisible(h) == 0 || !GetWindow(h, GW_OWNER).is_null() {
         return false;
     }
@@ -199,7 +203,7 @@ pub(super) unsafe fn collect(
     previous: &[Slot],
 ) -> Vec<Slot> {
     unsafe extern "system" fn scan(h: HWND, p: isize) -> i32 {
-        if is_app(h) {
+        if is_candidate(h) {
             (*(p as *mut Vec<HWND>)).push(h);
         }
         1
@@ -223,10 +227,7 @@ pub(super) unsafe fn collect(
     let pinned = slots.len();
     for h in handles {
         let Some(app) = resolve(h) else { continue };
-        if matches!(
-            filename(&app.exe).as_str(),
-            "searchhost.exe" | "startmenuexperiencehost.exe"
-        ) {
+        if is_shell_host(&app.exe) {
             continue;
         }
         let idx = slots

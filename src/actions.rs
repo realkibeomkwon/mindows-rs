@@ -133,16 +133,7 @@ unsafe extern "system" fn area(mon: HMONITOR, _: HDC, _: *mut RECT, l: isize) ->
 }
 unsafe fn external_app(h: HWND) -> bool {
     shell_pid(h) != std::process::id()
-        && icons::owner_path(h).is_some_and(|p| {
-            !matches!(
-                p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "searchhost.exe" | "startmenuexperiencehost.exe"
-            )
-        })
+        && icons::owner_path(h).is_some_and(|p| !dock::is_shell_host(&p.to_string_lossy()))
 }
 unsafe fn visible_bounds(h: HWND, outer: RECT) -> RECT {
     let mut frame = RECT::default();
