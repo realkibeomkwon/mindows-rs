@@ -31,7 +31,8 @@ fn defaults() -> Value {
     json!({
         "Pinned":[], "DockIconSize":48, "DockMagnification":true,
         "MenuBarTransparent":true, "ShowBtcTicker":true, "DockAutoHide":false,
-        "DockAutoHideAnimation":true, "TrayOrder":null, "UsageOrder":[], "ShowUsage":true,
+        "DockAutoHideAnimation":true, "TrayOrder":null, "UsageOrder":[], "ShowUsage":true, "HiddenUsage":[],
+        "UsagePeriods":{},
         "HiddenTrayIcons":[], "MaxTrayIcons":0,
         "HotCorners":vec![json!({"Action":"None","Modifiers":"None"});4],
         "DesktopShortcuts":desktop,
@@ -135,6 +136,10 @@ fn normalize(mut data: Value) -> Value {
                 a.iter()
                     .all(|p| p["Name"].is_string() && p["Path"].is_string())
             }),
+            "UsagePeriods" => item.is_object(),
+            "HiddenUsage" => item
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string)),
             "TrayOrder" | "HiddenTrayIcons" | "UsageOrder" => {
                 if let Some(a) = item.as_array_mut() {
                     a.retain(|x| x.as_str().is_some_and(|s| k == "UsageOrder" || valid_id(s)));
@@ -170,12 +175,11 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
 pub fn init(read_only: bool) {
     let mut path = env::var_os("APPDATA").map(|d| PathBuf::from(d).join(r"Mindows\config.json"));
     let original = path.as_deref().and_then(|p| read(p).ok().flatten());
-    let data = match original.as_deref() {
+    let mut data = match original.as_deref() {
         Some(bytes) => {
             serde_json::from_slice::<Value>(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(bytes))
                 .ok()
                 .filter(Value::is_object)
-                .map(normalize)
                 .unwrap_or_else(|| {
                     path = None;
                     eprintln!("Invalid config.json, preserving original");
@@ -184,10 +188,24 @@ pub fn init(read_only: bool) {
         }
         None => {
             let mut d = defaults();
+            d["HiddenUsage"] = Value::Null;
             d["Pinned"] = initial_pins();
             d
         }
     };
+    if data["HiddenUsage"].is_null() {
+        if let Some(file) =
+            env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"UsageBar\settings.json"))
+        {
+            if let Some(legacy) = fs::read(file)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            {
+                data["HiddenUsage"] = legacy["hidden"].clone();
+            }
+        }
+    }
+    let data = normalize(data);
     if read_only {
         path = None;
     }

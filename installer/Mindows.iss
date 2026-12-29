@@ -31,6 +31,7 @@ WizardStyle=modern
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [Files]
+Source: "CodexBar-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\publish\Mindows.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Public part only. uiAccess refuses to start unless the signing certificate is in the machine's trusted roots.
 Source: "MindowsSigning.cer"; DestDir: "{tmp}"; Flags: deleteafterinstall

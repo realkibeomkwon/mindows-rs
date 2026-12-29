@@ -331,12 +331,11 @@ impl Icon {
     pub fn own_tooltip(&self) -> bool {
         self.version == NOTIFYICON_VERSION_4
     }
-    pub fn listed(&self, usage: &[crate::usage::Item]) -> bool {
+    pub fn listed(&self) -> bool {
         self.visible()
             && !std::path::Path::new(self.path())
                 .file_name()
                 .is_some_and(|name| name.eq_ignore_ascii_case("UsageBar.exe"))
-            && !usage.first().is_some_and(|item| item.owns(self.owner))
             && !matches!(
                 self.guid,
                 0x9c5b7db61ce4c182422923e37820ae73 | 0x9c5b7db61ce4c182422923e37820ae74

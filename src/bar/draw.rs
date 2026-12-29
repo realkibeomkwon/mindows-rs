@@ -226,7 +226,7 @@ unsafe fn clock() -> String {
         if t.wHour >= 12 { "PM" } else { "AM" }
     )
 }
-pub(super) unsafe fn rounded(dc: HDC, r: RECT, radius: i32, color: u32) {
+pub(crate) unsafe fn rounded(dc: HDC, r: RECT, radius: i32, color: u32) {
     let pen = SelectObject(dc, GetStockObject(NULL_PEN));
     let old = SelectObject(dc, GetStockObject(DC_BRUSH));
     SetDCBrushColor(dc, color);
@@ -367,7 +367,7 @@ pub(super) unsafe fn render(h: HWND) {
         let providers = list(&cfg, "UsageOrder");
         let mut tray = icons
             .iter()
-            .filter(|i| i.listed(usage))
+            .filter(|i| i.listed())
             .map(|i| i.key())
             .chain([VOLUME.to_owned()])
             .filter(|id| !hidden.iter().any(|s| config::saved_as(id, s)))
@@ -663,7 +663,7 @@ pub(super) unsafe fn render(h: HWND) {
                             } else {
                                 fg
                             };
-                            if !logo::draw(dc, &i.logo, x + d(10), d(8), d(14), color) {
+                            if !logo::draw(dc, i.logo, x + d(10), d(8), d(14), color) {
                                 draw_text(
                                     dc,
                                     x + d(10),

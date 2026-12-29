@@ -1,5 +1,6 @@
 use super::*;
 use crate::bar::usage_logo;
+use crate::usage::settings::Period::*;
 use ai::Kind::*;
 
 impl Canvas {
@@ -41,10 +42,7 @@ impl Canvas {
                             ("메뉴 막대에 잔여량 표시", enabled)
                         } else {
                             self.rect([262, y - 1, right - 262, 1], 0, self.line);
-                            (
-                                "로그인 시 UsageBar 자동 실행",
-                                page.state.as_ref().unwrap().launch_at_login,
-                            )
+                            ("로그인 시 Mindows 자동 실행", LOGIN.get())
                         };
                         controls::row(i, label, bounds, Some(on), master || writable);
                         self.text(label, [x, y, w - 46, h], 0, false, self.fg);
@@ -70,7 +68,7 @@ impl Canvas {
                             true,
                             if focus { self.accent } else { muted },
                         );
-                        usage_logo(self.g, &p.logo, x + 19, y + 13, 18, self.fg);
+                        usage_logo(self.g, p.logo, x + 19, y + 13, 18, self.fg);
                         let status = if p.refreshing {
                             "확인 중".into()
                         } else if !p.installed && !p.available {
@@ -122,6 +120,10 @@ impl Canvas {
                                 self.text(label, [315, y + 43, 55, 22], 4, false, color);
                                 let mut detail = if !p.error.is_empty() {
                                     p.error.clone()
+                                } else if p.id == "gemini" {
+                                    "Gemini 모델 · 로그인/새로고침 공유 · ".into()
+                                } else if p.id == "agy" {
+                                    "Claude·GPT 모델 · 로그인/새로고침 공유 · ".into()
                                 } else if p.plan.is_empty() {
                                     String::new()
                                 } else {
@@ -134,6 +136,8 @@ impl Canvas {
                             } else {
                                 let note = if p.installed {
                                     "로그인 후 사용량을 확인할 수 있습니다.".into()
+                                } else if matches!(p.id.as_str(), "gemini" | "agy") {
+                                    "Antigravity CLI(agy)를 설치한 뒤 로그인하세요.".into()
                                 } else {
                                     format!("{} CLI를 설치한 뒤 로그인하세요.", p.id)
                                 };
@@ -154,47 +158,48 @@ impl Canvas {
                         self.switch(x, y, i, p.shown);
                         dim(active);
                     }
-                    Login(j) | Refresh(j) | Relogin(j) => {
+                    Login(j) | Refresh(j) | Relogin(j) | Display(j, _) => {
                         let p = &providers[j];
                         let (label, active) = match row.kind {
+                            Display(_, FiveHour) => ("5시간 사용량", true),
+                            Display(_, Weekly) => ("주간 사용량", true),
+                            Display(_, Auto) => ("자동", true),
                             Refresh(_) => ("새로고침", !p.refreshing),
-                            Login(_) => ("로그인", p.installed),
-                            _ => ("다시 로그인", p.installed),
+                            Login(_) => ("로그인", p.installed && !p.refreshing),
+                            _ => ("다시 로그인", p.installed && !p.refreshing),
+                        };
+                        let checked = match row.kind {
+                            Display(_, period) => Some(period == p.period),
+                            _ => None,
                         };
                         controls::row(
                             i,
                             &format!("{} {label}", p.name),
                             bounds,
-                            None,
+                            checked,
                             active && writable,
                         );
-                        let primary = matches!(row.kind, Login(_));
+                        let primary = matches!(row.kind, Login(_)) || checked == Some(true);
                         if focus {
                             self.rect([x - 2, y - 2, w + 4, h + 4], 8, self.accent);
+                            self.rect([x - 1, y - 1, w + 2, h + 2], 7, self.card);
                         }
                         self.rect(bounds, 6, if primary { self.accent } else { self.line });
-                        if !primary || focus {
+                        if !primary {
                             self.rect([x + 1, y + 1, w - 2, h - 2], 5, self.window);
                         }
                         self.text(
                             label,
                             bounds,
-                            0,
+                            if checked.is_some() { 4 } else { 0 },
                             true,
-                            if primary && !focus { u32::MAX } else { self.fg },
+                            if primary { u32::MAX } else { self.fg },
                         );
                         dim(active && writable);
                     }
                 }
             }
             let Some(state) = &page.state else {
-                self.text(
-                    "서비스를 관리하려면 Mindows 설정 연동을 지원하는 최신 UsageBar를 실행하세요.",
-                    [248, 124 - offset, width - 272, 80],
-                    0,
-                    false,
-                    muted,
-                );
                 return;
             };
             let bottom = page.bottom - offset;
@@ -239,7 +244,7 @@ impl Canvas {
             let mut x = (width + 220 - step * n) / 2;
             for p in items {
                 let color = if p.error.is_empty() { self.fg } else { muted };
-                usage_logo(self.g, &p.logo, x + 2, bottom + 50, 14, color);
+                usage_logo(self.g, p.logo, x + 2, bottom + 50, 14, color);
                 self.text(
                     &p.left,
                     [x + 17, bottom + 35, step - 17, 44],

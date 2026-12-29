@@ -50,12 +50,12 @@ pub fn register_shortcuts(enabled: bool) {
     }
 }
 pub fn tray_items() -> Vec<(String, String)> {
-    with_tray(|icons, usage| {
+    with_tray(|icons, _| {
         let mut items = vec![(
             "7820ae73-23e3-4229-82c1-e41cb67d5b9c".into(),
             "Volume".into(),
         )];
-        for i in icons.iter().filter(|i| i.listed(usage)) {
+        for i in icons.iter().filter(|i| i.listed()) {
             let name = std::path::Path::new(i.path())
                 .file_stem()
                 .and_then(|s| s.to_str())

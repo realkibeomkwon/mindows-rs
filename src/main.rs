@@ -51,14 +51,14 @@ fn with_tray<T>(f: impl FnOnce(&[Icon], &[usage::Item]) -> T) -> T {
 }
 
 unsafe fn refresh(h: HWND) {
-    let items = usage::load();
     let changed = system::refresh();
-    USAGE.with_borrow_mut(|old| {
-        if changed || *old != items {
-            *old = items;
-            InvalidateRect(h, null(), 1);
-        }
-    });
+    let items = usage::tick(system::online());
+    if changed || items.is_some() {
+        InvalidateRect(h, null(), 1);
+    }
+    if let Some(items) = items {
+        USAGE.set(items);
+    }
 }
 
 unsafe fn arm_clock(h: HWND) -> bool {
@@ -163,7 +163,7 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
                 }
                 let first = 2 + items.len() * USAGE_CELLS;
                 ICONS.with_borrow(|v| {
-                    for (n, i) in v.iter().filter(|i| i.listed(items)).enumerate() {
+                    for (n, i) in v.iter().filter(|i| i.listed()).enumerate() {
                         i.draw(dc, (first + n) as i32, cell, size);
                     }
                 });
@@ -198,7 +198,7 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
                 } else if ClientToScreen(h, &mut p) != 0 {
                     let slot = n - 2 - items.len() * USAGE_CELLS;
                     ICONS.with_borrow(|v| {
-                        if let Some(i) = v.iter().filter(|i| i.listed(items)).nth(slot) {
+                        if let Some(i) = v.iter().filter(|i| i.listed()).nth(slot) {
                             i.click(m, p)
                         }
                     });
@@ -477,6 +477,7 @@ unsafe fn session(explorer: HWND, pid: u32, created: u32) -> io::Result<bool> {
             }
         }
     };
+    usage::close();
     if IsWindow(h) != 0 {
         DestroyWindow(h);
     }
@@ -510,7 +511,7 @@ unsafe fn session(explorer: HWND, pid: u32, created: u32) -> io::Result<bool> {
                         };
                         eprintln!(
                             "{name} listed={} tip_empty={} order={:?} hidden={:?}",
-                            i.listed(usage),
+                            i.listed(),
                             i.tip.is_empty(),
                             matched("TrayOrder", config::pinned_as),
                             matched("HiddenTrayIcons", config::saved_as)

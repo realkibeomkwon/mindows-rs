@@ -174,6 +174,15 @@ fn task(action: Option<bool>) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+fn toggle_login() -> bool {
+    let enabled = !LOGIN.get();
+    if task(Some(enabled)) {
+        LOGIN.set(enabled);
+        true
+    } else {
+        false
+    }
+}
 unsafe fn held() -> u32 {
     let down = |v| GetKeyState(v) < 0;
     down(18) as u32
@@ -381,9 +390,7 @@ unsafe fn activate(h: HWND, i: usize) {
         }
         _ => match ROWS[page][i].1 {
             "Login" if config::writable() => {
-                if task(Some(!LOGIN.get())) {
-                    LOGIN.set(!LOGIN.get());
-                } else {
+                if !toggle_login() {
                     MessageBoxW(
                         h,
                         w!("로그인 시 자동 실행을 바꾸지 못했습니다."),
@@ -561,7 +568,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                 }
                 scroll(h, SCROLL.get());
             }
-            if PAGE.get() == 0 {
+            if matches!(PAGE.get(), 0 | AI) {
                 LOGIN.set(task(None));
             }
             backdrop(h);
@@ -675,6 +682,13 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
         _ => return DefWindowProcW(h, m, w, l),
     }
     0
+}
+pub unsafe fn open_ai() {
+    open();
+    let h = HWND_SETTINGS.get();
+    if !h.is_null() {
+        select(h, AI);
+    }
 }
 pub unsafe fn open() {
     let mut h = HWND_SETTINGS.get();
