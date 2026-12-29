@@ -10,7 +10,7 @@
 | ManagedShell, IconLoader.cs | icons, protocol, signal, bar | GUID 또는 path:UID:title, 콜백, 숨김·순서·오버플로, 앱별 해상도와 배지 |
 | BatteryPanel, BtcTicker.cs | bar, system, usage | 전원 팝업, BTC 선택 연결, Wi-Fi, 음량·휠, UsageBar 공급자와 팝업 |
 | DockWindow.xaml 및 코드, ShelfBlur.cs | dock | 24~96 DIP, 최대 1.75배 확대, 250ms 숨김, 바운스, 이름표, 유리 배경·테두리 |
-| WindowTracker.cs, NotificationBadges.cs | dock | 고정·실행 앱, UWP·PWA, 끌기, 휴지통, 검색, 배지, 창 전환과 메뉴 |
+| WindowTracker.cs | dock | 고정·실행 앱, UWP·PWA, 끌기, 휴지통, 검색, 창 전환과 메뉴 |
 | SettingsWindow, Config.cs | settings, config | 820×480, 220 사이드바, 7개 탭, 로그인, 기존 JSON, 즉시 반영 |
 | HotCorners.cs | actions | 주 화면 모서리 1픽셀, 보조 키, 10가지 동작, 화면 보호기 복원 |
 | VirtualDesktops.cs, WindowLayout.cs | actions | 9+9 단축키, 빈 데스크톱, 절반·사분면, 복원, 채우기·중앙·다음 화면 |

@@ -197,11 +197,7 @@ pub unsafe fn app_name(h: HWND) -> String {
     resolve(h).map_or_else(|| title(h), |v| v.name)
 }
 
-pub(super) unsafe fn collect(
-    cfg: &serde_json::Value,
-    badges: &badges::Badges,
-    previous: &[Slot],
-) -> Vec<Slot> {
+pub(super) unsafe fn collect(cfg: &serde_json::Value, previous: &[Slot]) -> Vec<Slot> {
     unsafe extern "system" fn scan(h: HWND, p: isize) -> i32 {
         if is_candidate(h) {
             (*(p as *mut Vec<HWND>)).push(h);
@@ -240,14 +236,6 @@ pub(super) unsafe fn collect(
         let s = &mut slots[idx];
         s.exe = app.exe;
         s.windows.push(h);
-        if let Some(n) = title(h)
-            .strip_prefix('(')
-            .and_then(|s| s.split_once(')'))
-            .and_then(|(n, _)| n.parse::<i32>().ok())
-            .filter(|n| *n > 0)
-        {
-            s.count = s.count.saturating_add(n);
-        }
     }
     if slots.len() > pinned {
         slots[pinned..].sort_by_key(|s| {
@@ -256,11 +244,6 @@ pub(super) unsafe fn collect(
                 .position(|o| o.key == s.key)
                 .unwrap_or(usize::MAX)
         });
-    }
-    for s in &mut slots {
-        if let Some(n) = badges.counts.get(&s.key.to_lowercase()) {
-            s.count = *n
-        }
     }
     slots.push(Slot::new(TRASH, "휴지통"));
     slots

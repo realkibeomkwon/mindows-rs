@@ -310,7 +310,7 @@ impl Dock {
             (p.size + pad).ceil() as i32,
             |g| {
                 if p.remove {
-                    draw::label(g, "제거", width / 2., 0., 24. * self.dpi, Some(self.light));
+                    draw::label(g, "제거", width / 2., 0., 24. * self.dpi, self.light);
                 }
                 images.draw(
                     g,

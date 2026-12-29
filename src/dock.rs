@@ -1,4 +1,3 @@
-mod badges;
 mod draw;
 mod glass;
 mod input;
@@ -52,7 +51,6 @@ struct Slot {
     exe: String,
     pinned: bool,
     windows: Vec<HWND>,
-    count: i32,
 }
 impl Slot {
     fn new(key: &str, name: &str) -> Self {
@@ -104,7 +102,6 @@ struct Dock {
 struct Docks {
     all: Vec<Dock>,
     slots: Vec<Slot>,
-    badges: badges::Badges,
     images: draw::Images,
 }
 thread_local! {static DOCKS:RefCell<Option<Docks>>=const{RefCell::new(None)};}
@@ -135,7 +132,6 @@ pub unsafe fn start() -> bool {
     let mut state = Docks {
         all: vec![],
         slots: vec![],
-        badges: badges::Badges::default(),
         images: draw::Images::new(),
     };
     let ok = state.sync();
@@ -258,9 +254,8 @@ impl Docks {
             return;
         }
         let positioning = redraw;
-        self.badges.update();
         let cfg = crate::config::get();
-        let mut slots = tracker::collect(&cfg, &self.badges, &self.slots);
+        let mut slots = tracker::collect(&cfg, &self.slots);
         let search = tracker::search_shown();
         redraw |= self
             .images
@@ -494,7 +489,7 @@ impl Dock {
                 (width / 2) as f32,
                 self.dpi * 0.5,
                 24. * self.dpi,
-                Some(self.light),
+                self.light,
             );
         });
         if self.tag_index.is_none() {
@@ -661,7 +656,7 @@ impl Dock {
             }
         }
         draw::layer(self.hwnd, self.pos, self.width, self.height, |g| {
-            use draw::{label, shape};
+            use draw::shape;
             if self.auto {
                 shape(
                     g,
@@ -773,15 +768,6 @@ impl Dock {
                     );
                     shape(g, [cx - d / 2., cy - d / 2., d, d], d / 2., fg, None);
                 }
-                if s.count != 0 {
-                    let text = match s.count {
-                        ..=0 => String::new(),
-                        100.. => "99+".to_owned(),
-                        n => n.to_string(),
-                    };
-                    let bh = n * 64. / 132.;
-                    label(g, &text, x + n + bh / 4., y - bh / 4., bh, None);
-                }
             }
         });
         self.update_tag(slots);
@@ -859,7 +845,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                     if over {
                         docks.timers();
                     } else {
-                        // Read badges before the first visible frame, including instant reveal.
                         docks.poll(false);
                     }
                 }

@@ -603,14 +603,7 @@ pub unsafe fn shape(
     GdipDeleteBrush(fill.cast());
 }
 
-pub unsafe fn label(
-    g: *mut GpGraphics,
-    text: &str,
-    anchor: f32,
-    top: f32,
-    height: f32,
-    tag: Option<bool>,
-) {
+pub unsafe fn label(g: *mut GpGraphics, text: &str, cx: f32, top: f32, height: f32, light: bool) {
     let s = wide(text);
     let mut family = null_mut();
     let mut font = null_mut();
@@ -618,7 +611,7 @@ pub unsafe fn label(
     if GdipCreateFontFamilyFromName(w!("Segoe UI"), null_mut(), &mut family) != 0 {
         GdipGetGenericFontFamilySansSerif(&mut family);
     }
-    let size = height * if tag.is_some() { 13. / 24. } else { 0.5 };
+    let size = height * (13. / 24.);
     GdipCreateFont(family, size, FontStyleRegular, UnitPixel, &mut font);
     GdipStringFormatGetGenericTypographic(&mut fmt);
     GdipSetStringFormatFlags(
@@ -640,20 +633,12 @@ pub unsafe fn label(
         null_mut(),
         null_mut(),
     );
-    let width = (bounds.Width + height * if tag.is_some() { 1. } else { 0.5 }).max(height);
-    let cx = if tag.is_some() {
-        anchor
-    } else {
-        anchor - width / 2.
-    };
-    let mut fg = 0xffffffff;
-    if let Some(light) = tag {
+    let width = (bounds.Width + height).max(height);
+    let fg = if light { 0xff000000 } else { 0xffffffff };
+    {
         let dpi = height / 24.;
         let height = bounds.Height + 6. * dpi;
         let top = top + (24. * dpi - height) / 2.;
-        if light {
-            fg = 0xff000000;
-        }
         let bg = if light { 0xf2f6f6f6 } else { 0xf22b2b2b };
         let border = if light { 0x22000000 } else { 0xff3d4040 };
         let mut b = null_mut();
@@ -683,49 +668,15 @@ pub unsafe fn label(
         GdipDeletePen(pen);
         GdipDeletePath(path);
         GdipDeleteBrush(b.cast());
-    } else {
-        shape(
-            g,
-            [cx - width / 2., top + height * 0.05, width, height],
-            height / 2.,
-            0x28000000,
-            None,
-        );
-        shape(
-            g,
-            [cx - width / 2., top, width, height],
-            height / 2.,
-            0xf2ff3b30,
-            None,
-        );
     }
     let mut b = null_mut();
     GdipCreateSolidFill(fg, &mut b);
-    let mut layout = RectF {
+    let layout = RectF {
         X: cx - width / 2.,
         Y: top,
         Width: width,
         Height: height,
     };
-    if tag.is_none() && !text.is_empty() {
-        let mut path = null_mut();
-        GdipCreatePath(FillModeWinding, &mut path);
-        if GdipAddPathString(
-            path,
-            s.as_ptr(),
-            -1,
-            family,
-            FontStyleRegular,
-            size,
-            &layout,
-            fmt,
-        ) == 0
-            && GdipGetPathWorldBounds(path, &mut bounds, null(), null()) == 0
-        {
-            layout.Y += top + height / 2. - bounds.Y - bounds.Height / 2.;
-        }
-        GdipDeletePath(path);
-    }
     GdipDrawString(g, s.as_ptr(), -1, font, &layout, fmt, b.cast());
     GdipDeleteBrush(b.cast());
     GdipDeleteStringFormat(fmt);
@@ -782,7 +733,7 @@ fn artwork_ignores_padding_and_distinguishes_sparse_icons() {
 }
 
 #[test]
-fn fractional_icon_edges_tag_width_and_badge_alignment() {
+fn fractional_icon_edges_and_tag_width() {
     let _gdi = crate::icons::GdiPlus::start().expect("GDI+");
     let mut pixels = vec![0u32; 320 * 80];
     unsafe {
@@ -814,9 +765,7 @@ fn fractional_icon_edges_tag_width_and_badge_alignment() {
             0
         );
         Image(icon.cast(), Some(src)).paint(graphics, 10.25, 60.558, 14.5);
-        label(graphics, "Claude", 160., 1.125, 54., Some(true));
-        label(graphics, "99+", 80., 8., 40., None);
-        label(graphics, "1", 312., 8., 42.75, None);
+        label(graphics, "Claude", 160., 1.125, 54., true);
         GdipDeleteGraphics(graphics);
         GdipDisposeImage(bitmap.cast());
     }
@@ -828,12 +777,6 @@ fn fractional_icon_edges_tag_width_and_badge_alignment() {
     let line = &pixels[28 * 320..29 * 320];
     let width = line[80..240].iter().filter(|&&p| p >> 24 > 128).count();
     assert!((143..=145).contains(&width), "Claude tag width {width}");
-    let start = line.iter().position(|&p| p != 0).unwrap();
-    assert!(
-        (24..=26).contains(&start) && line[79] != 0 && line[81] == 0,
-        "{start}"
-    );
-    assert!(line[267] == 0 && line[271] != 0 && line[311] != 0 && line[313] == 0);
     assert!(
         pixels
             .iter()
