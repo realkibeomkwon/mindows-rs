@@ -22,6 +22,7 @@ pub struct Provider {
     pub name: String,
     pub left: String,
     pub period: Period,
+    pub supports_five_hour: bool,
     pub logo: &'static str,
     pub error: String,
     pub plan: String,
@@ -51,6 +52,10 @@ fn ago(updated: Option<u64>, at: u64) -> String {
         Some(s) => format!("{}일 전", s / 86400),
     }
 }
+fn supports_five_hour(id: &str, windows: &[Window]) -> bool {
+    id != "grok" || windows.iter().any(|w| w.minutes == Some(300))
+}
+
 pub fn load() -> Option<State> {
     let cfg = config::get();
     let hidden = cfg["HiddenUsage"].as_array()?;
@@ -64,8 +69,9 @@ pub fn load() -> Option<State> {
         } else {
             &r.usage.windows
         };
+        let supports_five_hour = supports_five_hour(s.id, windows);
         let period = match cfg["UsagePeriods"][s.id].as_str() {
-            Some("5h") => Period::FiveHour,
+            Some("5h") if supports_five_hour => Period::FiveHour,
             Some("weekly") => Period::Weekly,
             _ => Period::Auto,
         };
@@ -80,6 +86,7 @@ pub fn load() -> Option<State> {
             installed: r.installed,
             refreshing: r.refreshing || r.logging_in,
             period,
+            supports_five_hour,
             left: period.remaining(windows),
             windows: windows.clone(),
             plan: r.usage.plan.clone(),
@@ -137,6 +144,21 @@ impl State {
             }
         }
     }
+}
+
+#[test]
+fn grok_requires_a_five_hour_window() {
+    let mut window = Window {
+        minutes: Some(10080),
+        label: "주간".into(),
+        used: 35.,
+        reset: None,
+    };
+    assert!(!supports_five_hour("grok", &[]));
+    assert!(!supports_five_hour("grok", &[window.clone()]));
+    assert!(supports_five_hour("codex", &[]));
+    window.minutes = Some(300);
+    assert!(supports_five_hour("grok", &[window]));
 }
 
 #[test]

@@ -207,7 +207,9 @@ pub(super) unsafe fn activate(h: HWND, i: usize) {
         let Some(s) = state else { return false };
         let action = match kind {
             Startup => return toggle_login(),
-            Display(j, period) => Action::Period(j, period),
+            Display(j, period) if period != FiveHour || s.providers[j].supports_five_hour => {
+                Action::Period(j, period)
+            }
             Show(j) => {
                 let service = &s.providers[j];
                 if service.shown && !service.can_hide || config::get()["ShowUsage"] != true {

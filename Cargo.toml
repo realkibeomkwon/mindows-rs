@@ -1,6 +1,6 @@
 [package]
 name = "mindows-rs"
-version = "26.1229.2"
+version = "26.1229.3"
 edition = "2021"
 
 [dependencies]

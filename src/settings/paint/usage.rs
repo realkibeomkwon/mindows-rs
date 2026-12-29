@@ -161,7 +161,7 @@ impl Canvas {
                     Login(j) | Refresh(j) | Relogin(j) | Display(j, _) => {
                         let p = &providers[j];
                         let (label, active) = match row.kind {
-                            Display(_, FiveHour) => ("5시간 사용량", true),
+                            Display(_, FiveHour) => ("5시간 사용량", p.supports_five_hour),
                             Display(_, Weekly) => ("주간 사용량", true),
                             Display(_, Auto) => ("자동", true),
                             Refresh(_) => ("새로고침", !p.refreshing),
