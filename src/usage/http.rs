@@ -169,19 +169,37 @@ fn exported_key(entries: &[Value]) -> Option<String> {
     })
 }
 
-fn opencode_key(home: &Path) -> Option<String> {
-    let exe = cli::find("opencode")?;
-    if let Ok(output) = cli::output(&exe, &["auth", "export"], Duration::from_secs(10)) {
-        if let Ok(entries) = serde_json::from_str::<Vec<Value>>(&output) {
-            // A successful export with no account must not resurrect an old 1.x key.
-            return exported_key(&entries);
+fn legacy_opencode(version: &str) -> bool {
+    let mut parts = version.trim().split('.');
+    parts.next() == Some("1")
+        && (0..2).all(|_| {
+            parts
+                .next()
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        })
+        && parts.next().is_none()
+}
+
+fn opencode_key(home: &Path) -> Result<String, String> {
+    let exe = cli::find("opencode").ok_or(OPENCODE)?;
+    let run = |args: &[&str]| cli::output(&exe, args, Duration::from_secs(10));
+    match run(&["auth", "export"]) {
+        Ok(output) => {
+            let entries = serde_json::from_str::<Vec<Value>>(&output).map_err(|_| FORMAT)?;
+            return exported_key(&entries).ok_or_else(|| OPENCODE.into());
+        }
+        Err(error) => {
+            if !legacy_opencode(&run(&["--version"])?) {
+                return Err(error);
+            }
         }
     }
-    let auth = read(&home.join(".local/share/opencode/auth.json"))?;
+    let auth = read(&home.join(".local/share/opencode/auth.json")).ok_or(OPENCODE)?;
     auth["opencode-go"]["key"]
         .as_str()
         .or_else(|| auth["opencode"]["key"].as_str())
         .map(str::to_owned)
+        .ok_or_else(|| OPENCODE.into())
 }
 
 struct Lock(PathBuf);
@@ -478,7 +496,7 @@ pub(super) fn fetch(id: &str) -> Result<Usage, String> {
             })
         }
         "opencode" => {
-            let key = opencode_key(&home).ok_or(OPENCODE)?;
+            let key = opencode_key(&home)?;
             let data = request(
                 w!("opencode.ai"),
                 w!("/zen/go/v1/usage"),
@@ -502,6 +520,14 @@ pub(super) fn fetch(id: &str) -> Result<Usage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_recognized_opencode_1_x_can_use_legacy_keys() {
+        assert!(legacy_opencode("1.14.23\r\n"));
+        for version in ["", "1", "1..2", "1.x.2", "1.2.3.4", "2.1.0", "error 1.2.3"] {
+            assert!(!legacy_opencode(version));
+        }
+    }
 
     #[test]
     fn selects_active_go_and_only_usage_windows() {
