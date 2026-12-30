@@ -121,7 +121,10 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
         {
             if GetLastError() == ERROR_TIMEOUT || !valid_shell(explorer, pid) {
                 // Let the monitor tear down the host outside this nested message.
-                eprintln!("reconnect at {m} {w} error {}", GetLastError());
+                log_error(format_args!(
+                    "Explorer relay {m} failed: {}",
+                    GetLastError()
+                ));
                 EXPLORER.set((null_mut(), 0));
             } else {
                 PostMessageW(h, WM_CLOSE, 0, 0);
@@ -233,7 +236,7 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_TIMER if w == MONITOR => {
             if !valid_shell(explorer, pid) {
-                eprintln!("reconnect at {m} {w} error {}", GetLastError());
+                log_error("Explorer tray disconnected");
                 EXPLORER.set((null_mut(), 0));
                 DestroyWindow(h);
             } else if keep_first(h, explorer) {
@@ -248,13 +251,13 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
                     return 0;
                 }
                 if first != explorer && valid_shell(first, shell_pid(GetShellWindow())) {
-                    eprintln!("reconnect at {m} {w} error {}", GetLastError());
+                    log_error("Explorer tray replaced");
                     EXPLORER.set((null_mut(), 0));
                 } else {
-                    eprintln!(
+                    log_error(format_args!(
                         "Lost tray priority to PID {}. Stopping tray host.",
                         shell_pid(first)
-                    );
+                    ));
                 }
                 DestroyWindow(h);
             }
@@ -350,15 +353,16 @@ unsafe fn run(mode: &str) -> io::Result<()> {
     }
     if GetLastError() == ERROR_ALREADY_EXISTS {
         CloseHandle(lock);
+        if mode == "--guard" {
+            return Ok(());
+        }
         return Err(io::Error::other(
             "Mindows is already running. Tray unchanged.",
         ));
     }
     FULL.set(mode != "--preview");
-    let result = if mode == "--restore" {
-        let restored = shell::restore();
-        announce(RegisterWindowMessageW(w!("TaskbarCreated")));
-        restored
+    let result = if matches!(mode, "--restore" | "--guard") {
+        shell::recover(mode == "--guard")
     } else {
         if FULL.get() {
             config::init(mode == "--test-ui");
@@ -377,6 +381,9 @@ unsafe fn run_host() -> io::Result<()> {
 
     let _gdiplus = icons::GdiPlus::start();
     let _audio = system::Audio::start();
+    if FULL.get() {
+        shell::start_guard()?;
+    }
     let mut deadline = FULL.get().then(|| Instant::now() + Duration::from_secs(30));
     let mut reconnecting = false;
     loop {
@@ -526,23 +533,47 @@ unsafe fn session(explorer: HWND, pid: u32, created: u32) -> io::Result<bool> {
     status
 }
 
+fn log_error(message: impl std::fmt::Display) {
+    use std::io::Write;
+    if let Some(dir) = std::env::var_os("APPDATA") {
+        let dir = std::path::PathBuf::from(dir).join("Mindows");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("crash.log");
+        if path.metadata().is_ok_and(|m| m.len() >= 1024 * 1024) {
+            let _ = std::fs::rename(&path, path.with_extension("log.old"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(
+                f,
+                "{:?} {}: {message}",
+                std::time::SystemTime::now(),
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(location) = info.location() {
+            log_error(format_args!("panic at {location}"));
+        }
+    }));
     let mode = std::env::args().nth(1).unwrap_or_default();
-    if !matches!(mode.as_str(), "" | "--restore" | "--preview" | "--test-ui") {
+    if mode == "--guard" {
+        if !shell::wait_for_host()? {
+            return Ok(());
+        }
+    } else if !matches!(mode.as_str(), "" | "--restore" | "--preview" | "--test-ui") {
         return Err(io::Error::other("Unknown argument"));
     }
     let result = unsafe { run(&mode) };
     if let Err(e) = &result {
-        use std::io::Write;
-        if let Some(dir) = std::env::var_os("APPDATA") {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(std::path::PathBuf::from(dir).join("Mindows/crash.log"))
-            {
-                let _ = writeln!(f, "{:?} Rust: {e}", std::time::SystemTime::now());
-            }
-        }
+        log_error(e);
     }
     result
 }

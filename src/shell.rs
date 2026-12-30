@@ -90,6 +90,96 @@ fn state_file() -> io::Result<PathBuf> {
     fs::create_dir_all(&dir)?;
     Ok(dir.join("taskbar-state.txt"))
 }
+
+fn guard_event(pid: u32) -> Vec<u16> {
+    format!("Local\\Mindows.Guard.{pid}\0")
+        .encode_utf16()
+        .collect()
+}
+
+pub unsafe fn start_guard() -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Threading::*;
+    let pid = std::process::id();
+    let exe: Vec<_> = std::env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let args: Vec<_> = format!("--guard {pid}\0").encode_utf16().collect();
+    let ready = CreateEventW(null(), 0, 0, guard_event(pid).as_ptr());
+    if ready.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    if GetLastError() == ERROR_ALREADY_EXISTS {
+        CloseHandle(ready);
+        return Err(io::Error::other("Recovery event already exists"));
+    }
+    // The installed UIAccess manifest requires shell activation even for our own child.
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpFile: exe.as_ptr(),
+        lpParameters: args.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+    let result = if ShellExecuteExW(&mut info) == 0 {
+        Err(io::Error::last_os_error())
+    } else if WaitForSingleObject(ready, 10000) != WAIT_OBJECT_0 {
+        Err(io::Error::other("Taskbar recovery guard failed to start"))
+    } else {
+        Ok(())
+    };
+    CloseHandle(ready);
+    result
+}
+
+pub fn wait_for_host() -> io::Result<bool> {
+    use windows_sys::Win32::System::Threading::*;
+    let pid = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::other("Missing host PID"))?;
+    unsafe {
+        let host = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if host.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let ready = OpenEventW(EVENT_MODIFY_STATE, 0, guard_event(pid).as_ptr());
+        let signaled = !ready.is_null() && SetEvent(ready) != 0;
+        if !ready.is_null() {
+            CloseHandle(ready);
+        }
+        let ended = signaled && WaitForSingleObject(host, INFINITE) == WAIT_OBJECT_0;
+        CloseHandle(host);
+        if !ended {
+            return Err(io::Error::other("Recovery guard synchronization failed"));
+        }
+        state_file()?.try_exists()
+    }
+}
+
+pub unsafe fn recover(automatic: bool) -> io::Result<()> {
+    if automatic && !state_file()?.try_exists()? {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut result = restore();
+    while automatic && result.is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        result = restore();
+    }
+    announce(RegisterWindowMessageW(w!("TaskbarCreated")));
+    if automatic {
+        if result.is_ok() {
+            log_error("Restored taskbar after unexpected exit");
+        } else {
+            MessageBoxW(null_mut(), w!("작업 표시줄을 복원하지 못했습니다. 탐색기를 다시 시작한 후 시작 메뉴에서 Mindows 작업 표시줄 복원을 실행하세요."), w!("Mindows"), MB_ICONWARNING);
+        }
+    }
+    result
+}
 unsafe fn trays(pid: u32, mut f: impl FnMut(HWND)) {
     for class in [CLASS, w!("Shell_SecondaryTrayWnd")] {
         let mut h = null_mut();
@@ -169,18 +259,36 @@ pub unsafe fn restore() -> io::Result<()> {
         return Err(io::Error::other("Explorer tray unavailable"));
     }
     let file = state_file()?;
-    trays(shell_pid(GetShellWindow()), |t| {
+    let pid = shell_pid(h);
+    trays(pid, |t| {
         ShowWindowAsync(t, SW_SHOWNOACTIVATE);
     });
-    if file.try_exists()? {
-        let state = read_state(&file)?;
+    restore_state(&file, |state| {
         appbar(h, ABM_SETSTATE, state);
-        if appbar(h, ABM_GETSTATE, 0) & 1 != state as usize & 1 {
+        appbar(h, ABM_GETSTATE, 0) & 1 == state as usize & 1 && valid_shell(h, pid)
+    })
+}
+
+fn restore_state(file: &std::path::Path, apply: impl FnOnce(isize) -> bool) -> io::Result<()> {
+    if file.try_exists()? {
+        if !apply(read_state(file)?) {
             return Err(io::Error::other("Taskbar state not restored"));
         }
         fs::remove_file(file)?;
     }
     Ok(())
+}
+
+#[test]
+fn failed_restore_keeps_the_original_state_for_retry() {
+    let file = std::env::temp_dir().join(format!("mindows-retry-{}", std::process::id()));
+    fs::File::create_new(&file).unwrap();
+    fs::write(&file, "3").unwrap();
+    assert!(restore_state(&file, |_| false).is_err());
+    assert_eq!(read_state(&file).unwrap(), 3);
+    restore_state(&file, |state| state == 3).unwrap();
+    assert!(!file.exists());
+    restore_state(&file, |_| panic!("no recovery needed")).unwrap();
 }
 unsafe fn recheck() {
     trays(EXPLORER.get().1, |t| {
