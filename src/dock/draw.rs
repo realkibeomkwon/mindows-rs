@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Duration;
 use windows_sys::Win32::Graphics::GdiPlus::*;
 
 const PARGB: i32 = 0xe200b;
@@ -215,26 +216,63 @@ impl Drop for Image {
         }
     }
 }
-type Loaded = (String, Option<(Pixels, [f32; 4], bool)>, bool);
+enum Request {
+    Icon(String, String, usize),
+    CheckBin,
+}
+enum Loaded {
+    Names(HashMap<String, String>),
+    Icon(String, Option<(Pixels, [f32; 4], bool)>, bool),
+    Missing(String),
+    Bin(Option<bool>),
+}
 pub struct Images {
-    requests: Sender<(String, String, usize)>,
+    pub(super) names: HashMap<String, String>,
+    requests: Sender<Request>,
     results: Receiver<Loaded>,
     changed: bool,
     cache: HashMap<String, Image>,
     search: [Image; 2],
     light: bool,
     full: Option<bool>,
+    next_bin: Option<Instant>,
+    retries: HashMap<String, Instant>,
 }
 impl Images {
     pub unsafe fn new() -> Self {
-        let (requests, rx) = channel::<(String, String, usize)>();
+        let (requests, rx) = channel();
         let (tx, results) = channel();
         std::thread::spawn(move || {
             use windows::Win32::System::Com::*;
+            let mut names_loaded = false;
             while let Result::Ok(first) = rx.recv() {
                 // Release the shell apartment between batches while the worker is idle.
                 let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                for (key, exe, owner) in std::iter::once(first).chain(rx.try_iter()) {
+                let mut notify = None;
+                for request in std::iter::once(first).chain(rx.try_iter()) {
+                    let Request::Icon(key, exe, owner) = request else {
+                        let mut bin = SHQUERYRBINFO {
+                            cbSize: size_of::<SHQUERYRBINFO>() as u32,
+                            ..Default::default()
+                        };
+                        let full = (SHQueryRecycleBinW(null(), &mut bin) == 0)
+                            .then_some(bin.i64NumItems != 0);
+                        if tx.send(Loaded::Bin(full)).is_err() {
+                            break;
+                        }
+                        continue;
+                    };
+                    notify = Some(owner);
+                    let path = std::path::Path::new(&key);
+                    if exe.is_empty()
+                        && path.is_absolute()
+                        && path.try_exists().is_ok_and(|exists| !exists)
+                    {
+                        if tx.send(Loaded::Missing(key)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let pixels = extract(&key).or_else(|| {
                         if exe.is_empty() || exe == key {
                             None
@@ -245,7 +283,7 @@ impl Images {
                     let native = key == TRASH
                         || filename(&key) == "explorer.exe"
                         || filename(&exe) == "explorer.exe"
-                        || std::path::Path::new(&key).is_dir();
+                        || path.is_dir();
                     let pixels = pixels.map(|mut pixels| {
                         let (bounds, sparse) = pixels.artwork();
                         if !native && !sparse {
@@ -253,17 +291,23 @@ impl Images {
                         }
                         (pixels, bounds, sparse)
                     });
-                    if tx.send((key, pixels, native)).is_err() {
+                    if tx.send(Loaded::Icon(key, pixels, native)).is_err() {
                         break;
                     }
                     PostMessageW(owner as HWND, LOADED, 0, 0);
                 }
                 if com.is_ok() {
+                    if let Some(owner) = notify.filter(|_| !names_loaded) {
+                        let _ = tx.send(Loaded::Names(names::load()));
+                        names_loaded = true;
+                        PostMessageW(owner as HWND, LOADED, 0, 0);
+                    }
                     CoUninitialize();
                 }
             }
         });
         Self {
+            names: HashMap::new(),
             requests,
             results,
             changed: false,
@@ -271,13 +315,15 @@ impl Images {
             search: [Image(null_mut(), None), Image(null_mut(), None)],
             light: !crate::shell::light(),
             full: None,
+            next_bin: Some(Instant::now()),
+            retries: HashMap::new(),
         }
     }
     pub fn ready(&self, key: &str) -> bool {
         if key == SEARCH {
             !self.search[0].0.is_null()
         } else {
-            self.cache.get(key).is_some_and(|v| v.1.is_some())
+            self.cache.get(key).is_some_and(|v| !v.0.is_null())
         }
     }
     pub unsafe fn update(&mut self, slots: &[Slot], light: bool, owner: HWND) -> bool {
@@ -296,39 +342,58 @@ impl Images {
             });
         }
         self.cache.retain(|k, _| slots.iter().any(|s| &s.key == k));
+        self.retries.retain(|k, _| self.cache.contains_key(k));
+        self.collect_loaded();
+        let now = Instant::now();
         for s in slots {
             if s.key.is_empty() || s.key == SEARCH {
                 continue;
             }
-            let mut reload = false;
-            if s.key == TRASH {
-                let mut bin = SHQUERYRBINFO {
-                    cbSize: size_of::<SHQUERYRBINFO>() as u32,
-                    ..Default::default()
-                };
-                if SHQueryRecycleBinW(null(), &mut bin) == 0 {
-                    let full = bin.i64NumItems != 0;
-                    reload = self.full != Some(full);
-                    self.full = Some(full);
-                }
-            }
-            if reload || !self.cache.contains_key(&s.key) {
+            if !self.cache.contains_key(&s.key)
+                || self.retries.get(&s.key).is_some_and(|at| now >= *at)
+            {
+                self.retries.remove(&s.key);
                 self.cache
                     .entry(s.key.clone())
                     .or_insert(Image(null_mut(), None));
-                let _ = self
-                    .requests
-                    .send((s.key.clone(), s.exe.clone(), owner as usize));
+                let _ =
+                    self.requests
+                        .send(Request::Icon(s.key.clone(), s.exe.clone(), owner as usize));
+            }
+            if s.key == TRASH && self.next_bin.is_some_and(|at| now >= at) {
+                self.next_bin = None;
+                let _ = self.requests.send(Request::CheckBin);
             }
         }
-        self.collect_loaded();
         std::mem::take(&mut self.changed)
     }
     pub(super) unsafe fn collect_loaded(&mut self) {
-        while let Result::Ok((key, pixels, native)) = self.results.try_recv() {
-            if let (Some(entry), Some((pixels, bounds, sparse))) =
-                (self.cache.get_mut(&key), pixels)
-            {
+        while let Result::Ok(result) = self.results.try_recv() {
+            let (key, pixels, native) = match result {
+                Loaded::Names(names) => {
+                    self.names = names;
+                    continue;
+                }
+                Loaded::Missing(key) => {
+                    self.retries
+                        .insert(key, Instant::now() + Duration::from_secs(10));
+                    continue;
+                }
+                Loaded::Bin(full) => {
+                    self.next_bin = Some(Instant::now() + Duration::from_secs(4));
+                    if let Some(full) = full {
+                        if self.full.replace(full).is_some_and(|old| old != full) {
+                            self.retries.insert(TRASH.into(), Instant::now());
+                        }
+                    }
+                    continue;
+                }
+                Loaded::Icon(key, pixels, native) => (key, pixels, native),
+            };
+            let Some(entry) = self.cache.get_mut(&key) else {
+                continue;
+            };
+            if let Some((pixels, bounds, sparse)) = pixels {
                 let mut img = null_mut();
                 if GdipCreateBitmapFromScan0(
                     pixels.width,
@@ -341,8 +406,20 @@ impl Images {
                 {
                     *entry = Image(img.cast(), Some(pixels)).styled(native, bounds, sparse);
                     self.changed = true;
+                    continue;
                 }
             }
+            if entry.0.is_null() {
+                let mut bitmap = null_mut();
+                if GdipCreateBitmapFromHICON(LoadIconW(null_mut(), IDI_APPLICATION), &mut bitmap)
+                    == 0
+                {
+                    *entry = Image(bitmap.cast(), None).styled(false, [18., 17., 92., 92.], true);
+                    self.changed = true;
+                }
+            }
+            self.retries
+                .insert(key, Instant::now() + Duration::from_secs(10));
         }
     }
     pub unsafe fn draw(&self, g: *mut GpGraphics, key: &str, active: bool, [x, y, n]: [f32; 3]) {
@@ -700,6 +777,63 @@ pub unsafe fn label(g: *mut GpGraphics, text: &str, cx: f32, top: f32, height: f
 }
 
 #[test]
+fn failed_icons_retry_once_after_delay_and_bin_checks_do_not_queue() {
+    use std::result::Result::Ok;
+    let _gdi = crate::icons::GdiPlus::start().unwrap();
+    unsafe {
+        let mut images = Images::new();
+        let (requests, rx) = channel();
+        let (tx, results) = channel();
+        images.requests = requests;
+        images.results = results;
+        let slots = [Slot::new("app", "App"), Slot::new(TRASH, "Bin")];
+        images.update(&slots, images.light, null_mut());
+        assert!(matches!(rx.try_recv(), Ok(Request::Icon(k, _, _)) if k == "app"));
+        assert!(matches!(rx.try_recv(), Ok(Request::Icon(k, _, _)) if k == TRASH));
+        assert!(matches!(rx.try_recv(), Ok(Request::CheckBin)));
+        tx.send(Loaded::Icon("app".into(), None, false)).unwrap();
+        images.update(&slots, images.light, null_mut());
+        assert!(images.ready("app"));
+        assert!(rx.try_recv().is_err());
+        *images.retries.get_mut("app").unwrap() = Instant::now();
+        images.update(&slots, images.light, null_mut());
+        images.update(&slots, images.light, null_mut());
+        assert!(matches!(rx.try_recv(), Ok(Request::Icon(k, _, _)) if k == "app"));
+        assert!(rx.try_recv().is_err());
+        tx.send(Loaded::Bin(Some(false))).unwrap();
+        images.update(&slots, images.light, null_mut());
+        assert!(rx.try_recv().is_err());
+        images.next_bin = Some(Instant::now());
+        images.update(&slots, images.light, null_mut());
+        assert!(matches!(rx.try_recv(), Ok(Request::CheckBin)));
+        tx.send(Loaded::Bin(Some(true))).unwrap();
+        images.update(&slots, images.light, null_mut());
+        assert!(matches!(rx.try_recv(), Ok(Request::Icon(k, _, _)) if k == TRASH));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn missing_pinned_executable_is_hidden_until_retry() {
+    let _gdi = crate::icons::GdiPlus::start().unwrap();
+    let path = std::env::temp_dir().join(format!("mindows-missing-{}.exe", std::process::id()));
+    assert!(!path.exists());
+    let key = path.to_str().unwrap();
+    unsafe {
+        let mut images = Images::new();
+        let slots = [Slot::new(key, "Missing")];
+        images.update(&slots, images.light, null_mut());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !images.retries.contains_key(key) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            images.collect_loaded();
+        }
+        assert!(images.retries.contains_key(key));
+        assert!(!images.ready(key));
+    }
+}
+
+#[test]
 fn loaded_icons_shrink_before_the_next_layout_and_trigger_one_redraw() {
     let _gdi = crate::icons::GdiPlus::start().unwrap();
     unsafe {
@@ -713,7 +847,7 @@ fn loaded_icons_shrink_before_the_next_layout_and_trigger_one_redraw() {
             width: 256,
             height: 256,
         };
-        tx.send((
+        tx.send(Loaded::Icon(
             "app".into(),
             Some((pixels, [0., 0., 256., 256.], false)),
             false,

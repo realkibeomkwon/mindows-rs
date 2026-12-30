@@ -1,6 +1,7 @@
 mod draw;
 mod glass;
 mod input;
+mod names;
 mod tracker;
 use std::{
     cell::RefCell,
@@ -262,6 +263,11 @@ impl Docks {
             .images
             .update(&slots, self.all[0].light, self.all[0].hwnd);
         slots.retain(|s| self.images.ready(&s.key));
+        for slot in &mut slots {
+            if let Some(name) = self.images.names.get(&slot.key.to_ascii_lowercase()) {
+                slot.name.clone_from(name);
+            }
+        }
         let end = slots.partition_point(|s| s.key == SEARCH || s.pinned);
         if slots.get(end).is_some_and(|s| s.key != TRASH) {
             slots.insert(end, Slot::default());
@@ -590,15 +596,19 @@ impl Dock {
             || self.returning.is_some()
     }
     fn layout(&mut self, slots: &[Slot]) -> [f32; 4] {
-        let unit = self.base / 132.;
         let pitch = |s: &Slot| if s.key.is_empty() { 80. } else { 170. };
-        let total = (30. - 170. * self.collapse + slots.iter().map(pitch).sum::<f32>()) * unit;
+        let units = 30. + slots.iter().map(pitch).sum::<f32>();
+        // Keep the AppBar reservation stable while the number of running apps changes.
+        let width = self.width as f32;
+        let fit = (width / (units * self.base / 132. + 3. * (self.max - self.base))).min(1.);
+        let base = self.base * fit;
+        let unit = base / 132.;
+        let total = (units - 170. * self.collapse) * unit;
         let mut left = (self.width as f32 - total) / 2.;
         let mut x = left + 15. * unit;
         let mut extra = 0.;
         let mut shift = 0.;
-        let top = self.height as f32 - self.shelf_height()
-            + self.slide * (self.shelf_height() + 2. * self.dpi);
+        let top = self.height as f32 - 212. * unit + self.slide * (212. * unit + 2. * self.dpi);
         self.boxes.clear();
         for (i, s) in slots.iter().enumerate() {
             let sep = s.key.is_empty();
@@ -610,15 +620,16 @@ impl Dock {
             let w = pitch(s) * unit * scale;
             let mut grow = 0.;
             if let Some(a) = self.anchor.filter(|_| !sep && w > 0.) {
-                let d = ((a - x - w / 2.).abs() / (self.base * 3.3)).min(1.);
+                let d = ((a - x - w / 2.).abs() / (base * 3.3)).min(1.);
                 grow = (self.max - self.base)
+                    * fit
                     * scale
                     * self.blend
                     * ((d * std::f32::consts::PI).cos() + 1.)
                     / 2.;
                 shift += grow * ((a - x) / w).clamp(0., 1.);
             }
-            let size = if sep { 0. } else { self.base * scale + grow };
+            let size = if sep { 0. } else { base * scale + grow };
             self.boxes.push([
                 x + extra + w / 2. + grow / 2. - size / 2.,
                 top + 167. * unit - size,
@@ -627,13 +638,14 @@ impl Dock {
             x += w;
             extra += grow;
         }
+        shift = shift.clamp((extra - left).min(left), left);
         left -= shift;
         for b in &mut self.boxes {
             b[0] -= shift;
         }
         self.zone = [
             left,
-            top - self.max + self.base - 4. * self.dpi,
+            top - (self.max - self.base) * fit - 4. * self.dpi,
             total + extra,
         ];
         [left, top, total + extra, 202. * unit]
@@ -662,7 +674,7 @@ impl Dock {
             return;
         }
         let [l, t, w, h] = self.layout(slots);
-        let u = self.base / 132.;
+        let u = h / 202.;
         let radius = 58. * u;
         let dpi = self.dpi;
         if !self.transparent {
@@ -957,6 +969,26 @@ fn tooltip_moves_and_resizes_when_the_title_changes() {
         d.update_tag(&slots);
         assert!(rect(d.tag).1 > width);
         DestroyWindow(d.tag);
+    }
+}
+
+#[test]
+fn crowded_dock_keeps_every_icon_on_screen() {
+    let mut d = Dock::default();
+    (d.width, d.height, d.base, d.max, d.dpi) = (1920, 280, 96., 168., 1.);
+    let mut items = vec![Slot::new("app", "App"); 18];
+    items.insert(17, Slot::default());
+    d.blend = 1.;
+    for x in (0..=1920).step_by(20) {
+        d.anchor = Some(x as f32);
+        let [left, _, width, _] = d.layout(&items);
+        assert!(left >= -0.01 && left + width <= 1920.01);
+        for (i, &[x, y, n]) in d.boxes.iter().enumerate() {
+            if !items[i].key.is_empty() {
+                assert!(x >= 0. && x + n <= 1920.);
+                assert_eq!(d.hit(x + n / 2., y + n / 2.), Some(i));
+            }
+        }
     }
 }
 
