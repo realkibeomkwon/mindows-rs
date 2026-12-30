@@ -144,7 +144,9 @@ pub unsafe fn priority(host: HWND) {
         assert_eq!(FindWindowW(crate::CLASS, null()), other);
         assert!(!crate::keep_first(host, null_mut()));
         assert_eq!(FindWindowW(crate::CLASS, null()), other);
+        crate::NEEDS_ICONS.set(false);
         assert!(crate::keep_first(host, other));
+        assert!(crate::NEEDS_ICONS.take());
         assert_eq!(FindWindowW(crate::CLASS, null()), host);
     }
     assert_ne!(DestroyWindow(other), 0);
@@ -242,6 +244,10 @@ pub unsafe fn exercise(host: HWND, local: bool) {
     assert_ne!(ClientToScreen(host, &mut point), 0);
     let screen = point.x as u16 as usize | ((point.y as u16 as usize) << 16);
     let callback = icon.uCallbackMessage;
+    if local {
+        crate::retain_message_icons();
+        assert_eq!(crate::snapshot(), ["변경"]);
+    }
     for v4 in [false, true] {
         if v4 {
             icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -276,6 +282,11 @@ pub unsafe fn exercise(host: HWND, local: bool) {
         }
     }
     assert!(!SetThreadDpiAwarenessContext(previous).is_null());
+    if local {
+        icon.uFlags = NIF_ICON | NIF_MESSAGE;
+        assert_ne!(Shell_NotifyIconW(NIM_ADD, &icon), 0);
+        assert_eq!(crate::snapshot().len(), 1);
+    }
     assert_ne!(Shell_NotifyIconW(NIM_DELETE, &icon), 0);
     if !local {
         assert_ne!(DestroyWindow(owner), 0);
@@ -302,5 +313,10 @@ pub unsafe fn exercise(host: HWND, local: bool) {
     assert!(crate::snapshot().is_empty());
     assert_eq!(GetWindowLongPtrW(owner, GWLP_USERDATA), 4);
     crate::EXPLORER.set((null_mut(), 0));
+    icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    assert_ne!(Shell_NotifyIconW(NIM_ADD, &icon), 0);
+    assert_eq!(crate::snapshot(), ["변경"]);
     assert_ne!(DestroyWindow(owner), 0);
+    crate::retain_message_icons();
+    assert!(crate::snapshot().is_empty());
 }

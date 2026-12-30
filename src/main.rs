@@ -7,6 +7,7 @@ mod icons;
 mod launch;
 mod popup;
 mod protocol;
+mod rex;
 mod settings;
 mod shell;
 mod signal;
@@ -44,6 +45,8 @@ thread_local! {
     static ICONS: RefCell<Vec<Icon>> = const { RefCell::new(Vec::new()) };
     static EXPLORER: Cell<(HWND,u32)> = const { Cell::new((null_mut(),0)) };
     static NEEDS_ICONS: Cell<bool> = const { Cell::new(false) };
+    static LAST_ANNOUNCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static SLOW_MONITOR: Cell<bool> = const { Cell::new(false) };
 }
 
 fn with_tray<T>(f: impl FnOnce(&[Icon], &[usage::Item]) -> T) -> T {
@@ -90,6 +93,7 @@ unsafe fn keep_first(h: HWND, explorer: HWND) -> bool {
     if explorer.is_null() || first != explorer {
         return false;
     }
+    NEEDS_ICONS.set(true);
     let flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE;
     if FULL.get() && GetWindowLongW(explorer, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 {
         // Keep Explorer in the topmost group, directly behind the hidden host.
@@ -240,7 +244,12 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
                 EXPLORER.set((null_mut(), 0));
                 DestroyWindow(h);
             } else if keep_first(h, explorer) {
-                if NEEDS_ICONS.take() {
+                if NEEDS_ICONS.get()
+                    && LAST_ANNOUNCE
+                        .get()
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                {
+                    NEEDS_ICONS.set(false);
                     announce(RegisterWindowMessageW(w!("TaskbarCreated")));
                 }
             } else {
@@ -334,7 +343,10 @@ unsafe fn host() -> io::Result<HWND> {
 }
 
 unsafe fn announce(msg: u32) {
-    PostMessageW(HWND_BROADCAST, msg, 0, 0);
+    if msg != 0 {
+        LAST_ANNOUNCE.set(Some(Instant::now()));
+        PostMessageW(HWND_BROADCAST, msg, 0, 0);
+    }
 }
 
 unsafe fn run(mode: &str) -> io::Result<()> {
@@ -401,17 +413,24 @@ unsafe fn run_host() -> io::Result<()> {
             if FULL.get() {
                 shell::hide(explorer)?;
             }
+            if reconnecting {
+                retain_message_icons();
+            } else if FULL.get() {
+                ICONS.with_borrow_mut(rex::restore);
+            }
             let outcome = session(explorer, pid, created);
 
             if FULL.get() {
                 shell::stop();
-                if !shell::explorer_tray().is_null() {
+                if (outcome.is_err() || !EXPLORER.get().0.is_null())
+                    && !shell::explorer_tray().is_null()
+                {
                     shell::restore()?;
                 }
             }
             let started = outcome?;
-            ICONS.with_borrow_mut(Vec::clear);
             if started && !EXPLORER.get().0.is_null() {
+                ICONS.with_borrow_mut(Vec::clear);
                 if valid_shell(FindWindowW(CLASS, null()), shell_pid(GetShellWindow())) {
                     announce(created);
                 }
@@ -435,6 +454,25 @@ unsafe fn run_host() -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+unsafe fn retain_message_icons() {
+    // HWND_BROADCAST skips message-only owners such as RexTrayClass.
+    let mut owners = Vec::new();
+    let mut h = null_mut();
+    loop {
+        h = FindWindowExW(HWND_MESSAGE, h, null(), null());
+        if h.is_null() {
+            break;
+        }
+        owners.push(h);
+    }
+    ICONS.with_borrow_mut(|icons| {
+        icons.retain(|i| {
+            owners.contains(&i.owner)
+                && icons::owner_path(i.owner).is_some_and(|p| p.to_string_lossy() == i.path())
+        });
+    });
 }
 
 unsafe fn session(explorer: HWND, pid: u32, created: u32) -> io::Result<bool> {

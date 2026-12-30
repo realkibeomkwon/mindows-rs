@@ -103,7 +103,7 @@ fn read_icons(path: &Path) -> Option<Vec<Pair>> {
     Some(pairs)
 }
 
-fn decode(data: &[u8], size: i32) -> Option<HICON> {
+pub(crate) fn decode(data: &[u8], size: i32) -> Option<HICON> {
     if !data.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
         || data.get(16..20)? != size.to_be_bytes()
         || data.get(20..24)? != size.to_be_bytes()
