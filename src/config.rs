@@ -172,17 +172,40 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+fn backup_invalid(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut backup = fs::File::create_new(path.with_extension("json.bak"))?;
+    backup.write_all(bytes)?;
+    backup.sync_all()
+}
+
 pub fn init(read_only: bool) {
+    use windows_sys::{core::w, Win32::UI::WindowsAndMessaging::*};
     let mut path = env::var_os("APPDATA").map(|d| PathBuf::from(d).join(r"Mindows\config.json"));
-    let original = path.as_deref().and_then(|p| read(p).ok().flatten());
+    let mut original = match path.as_deref().map(read).transpose() {
+        Ok(bytes) => bytes.flatten(),
+        Err(e) => {
+            crate::log_error(format_args!("Config read failed: {e}"));
+            path = None;
+            None
+        }
+    };
+    let mut recover = false;
     let mut data = match original.as_deref() {
         Some(bytes) => {
             serde_json::from_slice::<Value>(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(bytes))
                 .ok()
                 .filter(Value::is_object)
                 .unwrap_or_else(|| {
-                    path = None;
-                    eprintln!("Invalid config.json, preserving original");
+                    crate::log_error("Invalid config.json");
+                    if read_only || unsafe {
+                        MessageBoxW(std::ptr::null_mut(),
+                            w!("설정 파일을 읽을 수 없습니다. 원본을 config.json.bak으로 백업하고 기본 설정으로 복구할까요?"),
+                            w!("Mindows"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING)
+                    } != IDYES {
+                        path = None;
+                    } else {
+                        recover = true;
+                    }
                     defaults()
                 })
         }
@@ -206,8 +229,26 @@ pub fn init(read_only: bool) {
         }
     }
     let data = normalize(data);
+    if recover {
+        let file = path.as_ref().unwrap();
+        if let Err(e) = backup_invalid(file, original.as_deref().unwrap())
+            .and_then(|_| save(file, &data, &mut original))
+        {
+            crate::log_error(format_args!("Config recovery failed: {e}"));
+            path = None;
+        }
+    }
     if read_only {
         path = None;
+    } else if path.is_none() {
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                w!("설정 원본을 유지합니다. 이번 실행 중 변경한 설정은 저장되지 않습니다."),
+                w!("Mindows"),
+                MB_ICONWARNING,
+            );
+        }
     }
     *STATE.lock().unwrap() = Some(State {
         data: Arc::new(data),
@@ -274,7 +315,7 @@ fn change(update: impl FnOnce(&mut Value)) {
     if let Some(path) = &state.path {
         if let Err(e) = save(path, &data, &mut state.original) {
             drop(guard);
-            eprintln!("Config save failed: {e}");
+            crate::log_error(format_args!("Config save failed: {e}"));
             unsafe {
                 use windows_sys::{core::w, Win32::UI::WindowsAndMessaging::*};
                 MessageBoxW(
@@ -483,6 +524,16 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn damaged_config_backup_never_overwrites_an_earlier_copy() {
+        let file = env::temp_dir().join(format!("mindows-damaged-{}.json", std::process::id()));
+        backup_invalid(&file, b"{bad").unwrap();
+        assert!(backup_invalid(&file, b"other").is_err());
+        let backup = file.with_extension("json.bak");
+        assert_eq!(fs::read(&backup).unwrap(), b"{bad");
+        fs::remove_file(backup).unwrap();
+    }
+
     #[test]
     fn external_changes_survive() {
         let p = env::temp_dir().join(format!(
