@@ -164,7 +164,7 @@ struct Record {
     available: bool,
     refreshing: bool,
     logging_in: bool,
-    pending: bool,
+    pending: Option<Request>,
 }
 impl Record {
     fn finish(&mut self, result: Result<Usage, String>) {
@@ -183,10 +183,19 @@ static RECORDS: LazyLock<Mutex<[Record; SERVICES.len()]>> =
 static CHANGED: AtomicBool = AtomicBool::new(true);
 thread_local! {
  static LAST:Cell<Option<Instant>>=const{Cell::new(None)};
- static ONLINE:Cell<bool>=const{Cell::new(false)};
+ static DISCOVERED:Cell<bool>=const{Cell::new(false)};
 }
 
-fn start(i: usize, login: bool) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum Request {
+    Discover,
+    Automatic,
+    Refresh,
+    Login,
+}
+
+fn start(i: usize, request: Request) -> bool {
+    let login = request == Request::Login;
     let i = source(i);
     let id = SERVICES[i].id;
     {
@@ -199,10 +208,12 @@ fn start(i: usize, login: bool) -> bool {
             record.logging_in = true;
         } else {
             if record.logging_in || record.refreshing {
-                record.pending = true;
+                if request == Request::Refresh || record.pending.is_none() {
+                    record.pending = Some(request);
+                }
                 return true;
             }
-            record.pending = false;
+            record.pending = None;
             record.refreshing = true;
         }
     }
@@ -219,9 +230,10 @@ fn start(i: usize, login: bool) -> bool {
                     return;
                 }
                 drop(records);
-                start(i, false);
+                start(i, Request::Refresh);
                 return;
             }
+            let mut request = request;
             loop {
                 let installed = cli::find(id).is_some();
                 let available = if id == "claude" {
@@ -238,7 +250,7 @@ fn start(i: usize, login: bool) -> bool {
                     records[i].installed = installed;
                     records[i].available = available;
                 }
-                let result = available.then(|| match id {
+                let result = (available && request != Request::Discover).then(|| match id {
                     "claude" | "opencode" => http::fetch(id),
                     _ => cli::fetch(id),
                 });
@@ -246,16 +258,17 @@ fn start(i: usize, login: bool) -> bool {
                 let r = &mut records[i];
                 if let Some(result) = result {
                     r.finish(result)
-                } else {
+                } else if !available {
                     r.usage = Usage::default();
                     r.updated = None;
                     r.error.clear();
                 }
-                r.refreshing = std::mem::take(&mut r.pending) && !r.logging_in;
                 CHANGED.store(true, Ordering::Release);
-                if !r.refreshing {
+                let Some(next) = r.pending.take().filter(|_| !r.logging_in) else {
+                    r.refreshing = false;
                     break;
-                }
+                };
+                request = next;
             }
         });
     if worker.is_err() {
@@ -274,21 +287,37 @@ fn start(i: usize, login: bool) -> bool {
 
 fn refresh(id: &str) {
     if let Some(i) = SERVICES.iter().position(|s| s.id == id) {
-        start(i, false);
+        start(i, Request::Refresh);
     }
 }
 
-pub unsafe fn tick(online: bool) -> Option<Vec<Item>> {
-    let reconnected = !ONLINE.replace(online) && online;
-    if reconnected
-        || LAST
-            .get()
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(300))
+fn scheduled(online: bool, enabled: bool) -> Option<Request> {
+    let first = !DISCOVERED.replace(true);
+    if !online || !enabled {
+        if LAST.take().is_some() {
+            for r in RECORDS.lock().unwrap().iter_mut() {
+                if r.pending == Some(Request::Automatic) {
+                    r.pending = None;
+                }
+            }
+        }
+        return first.then_some(Request::Discover);
+    }
+    if LAST
+        .get()
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(300))
     {
-        LAST.set(Some(Instant::now()));
+        return None;
+    }
+    LAST.set(Some(Instant::now()));
+    Some(Request::Automatic)
+}
+
+pub unsafe fn tick(online: bool) -> Option<Vec<Item>> {
+    if let Some(request) = scheduled(online, crate::config::get()["ShowUsage"] == true) {
         for i in 0..SERVICES.len() {
             if source(i) == i {
-                start(i, false);
+                start(i, request);
             }
         }
     }
@@ -314,11 +343,10 @@ pub struct Item {
 }
 
 fn items(state: &settings::State) -> Vec<Item> {
-    let any = state.providers.iter().any(|p| p.available && p.shown);
     state
         .providers
         .iter()
-        .filter(|p| p.available && (p.shown || !any))
+        .filter(|p| p.available && p.shown)
         .map(|p| {
             let tip = if !p.error.is_empty() {
                 p.error.clone()
@@ -370,6 +398,22 @@ impl Item {
 }
 
 #[test]
+fn automatic_usage_waits_for_network_and_visibility() {
+    assert!(scheduled(true, false) == Some(Request::Discover));
+    assert!(scheduled(true, false).is_none());
+    DISCOVERED.set(false);
+    assert!(scheduled(false, true) == Some(Request::Discover));
+    assert!(scheduled(false, true).is_none());
+    assert!(scheduled(true, false).is_none());
+    assert!(scheduled(true, true) == Some(Request::Automatic));
+    assert!(scheduled(true, true).is_none());
+    assert!(scheduled(true, false).is_none());
+    assert!(scheduled(true, true) == Some(Request::Automatic));
+    assert!(scheduled(false, true).is_none());
+    assert!(scheduled(true, true) == Some(Request::Automatic));
+}
+
+#[test]
 fn popup_target_survives_missing_and_hidden_providers() {
     let mut state = settings::load().unwrap();
     for p in &mut state.providers {
@@ -377,6 +421,9 @@ fn popup_target_survives_missing_and_hidden_providers() {
         p.shown = false;
     }
     state.providers[1].shown = true;
+    state.providers[1].available = false;
+    assert!(items(&state).is_empty());
+    state.providers[1].available = true;
     state.providers[1].left = "43%".into();
     state.providers[2].shown = true;
     state.providers[2].error = "offline".into();
@@ -417,6 +464,8 @@ fn stale_usage_and_reset_time() {
 #[ignore = "uses installed service CLIs and their current accounts"]
 fn installed_usage_providers() {
     crate::config::init(true);
+    crate::config::set("ShowUsage", serde_json::json!(true));
+    crate::config::set("HiddenUsage", serde_json::json!([]));
     unsafe {
         tick(true);
     }

@@ -1,4 +1,4 @@
-use super::{now, start, Window, CHANGED, RECORDS, SERVICES};
+use super::{now, start, Request, Window, CHANGED, RECORDS, SERVICES};
 use crate::config;
 use serde_json::json;
 use std::sync::atomic::Ordering;
@@ -113,8 +113,8 @@ impl State {
             return false;
         }
         match action {
-            Action::Login(_) => p.installed && start(i, true),
-            Action::Refresh(_) => p.available && start(i, false),
+            Action::Login(_) => p.installed && start(i, Request::Login),
+            Action::Refresh(_) => p.available && start(i, Request::Refresh),
             Action::Period(_, period) => {
                 let mut periods = config::get()["UsagePeriods"].clone();
                 periods[&p.id] = json!(match period {
