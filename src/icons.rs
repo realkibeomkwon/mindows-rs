@@ -237,7 +237,7 @@ fn grok_fallback(path: &str, image: HICON, size: i32) -> Option<HICON> {
 }
 
 fn faded_frame(data: &[u8]) -> bool {
-    data.chunks_exact(4).all(|pixel| pixel[3] < 32)
+    data.as_chunks::<4>().0.iter().all(|pixel| pixel[3] < 32)
 }
 
 fn extract(exe: &std::path::Path, size: i32) -> Option<HICON> {
@@ -454,7 +454,7 @@ impl Icon {
 #[test]
 fn grok_faded_frame_preserves_visible_badges() {
     let mut data = [0u8; 18 * 18 * 4];
-    for row in data.chunks_exact_mut(18 * 4) {
+    for row in data.as_chunks_mut::<{ 18 * 4 }>().0 {
         row[8 * 4 + 3] = 17;
     }
     assert!(faded_frame(&data));
