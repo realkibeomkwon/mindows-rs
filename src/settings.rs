@@ -124,63 +124,81 @@ unsafe fn backdrop(h: HWND) {
     InvalidateRect(h, null(), 0);
 }
 
-fn task(action: Option<bool>) -> bool {
-    let Some(root) = std::env::var_os("SystemRoot") else {
+const LOGIN_TIMER: usize = 2;
+thread_local! {
+    static JOB: RefCell<Option<std::thread::JoinHandle<Option<bool>>>> = const { RefCell::new(None) };
+    static TOGGLING: Cell<bool> = const { Cell::new(false) };
+}
+fn task(mode: &str) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let root = std::path::PathBuf::from(std::env::var_os("SystemRoot")?);
+    let script = concat!(
+        "& {\n",
+        include_str!("settings/task.ps1"),
+        "\n} $env:MINDOWS_MODE $env:MINDOWS_EXE"
+    );
+    let mut child = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("MINDOWS_EXE", std::env::current_exe().ok()?)
+        .env("MINDOWS_MODE", mode)
+        .creation_flags(0x08000000)
+        .spawn()
+        .ok()?;
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), 15000) } != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        crate::log_error("Login task operation timed out");
+        return None;
+    }
+    match child.wait().ok()?.code()? {
+        10 => Some(false),
+        11 => Some(true),
+        _ => None,
+    }
+}
+fn request_login(h: HWND, toggle: bool) -> bool {
+    if unsafe { SetTimer(h, LOGIN_TIMER, 100, None) } == 0 {
+        return false;
+    }
+    // Use the displayed state even when the original query is still pending.
+    if JOB.with_borrow(Option::is_some) && (!toggle || TOGGLING.get()) {
+        return true;
+    }
+    let mode = if !toggle {
+        "Query"
+    } else if LOGIN.get() {
+        "Disable"
+    } else {
+        "Enable"
+    };
+    let Ok(worker) = std::thread::Builder::new().spawn(move || task(mode)) else {
+        unsafe {
+            KillTimer(h, LOGIN_TIMER);
+        }
         return false;
     };
-    let dir = std::path::PathBuf::from(root).join("System32");
-    let mut cmd = if let Some(enable) = action {
-        if !config::writable() {
-            return false;
-        }
-        let mut cmd = Command::new(dir.join(r"WindowsPowerShell\v1.0\powershell.exe"));
-        cmd.args(["-NoProfile","-NonInteractive","-Command",r#"
-            $ErrorActionPreference='Stop'
-            $svc=New-Object -ComObject Schedule.Service
-            $svc.Connect()
-            $folder=$svc.GetFolder('\')
-            if ($env:MINDOWS_ENABLE -eq '1') {
-                $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name
-                $task=$svc.NewTask(0)
-                $task.Triggers.Create(9).UserId=$user
-                $task.Principal.UserId=$user
-                $task.Principal.LogonType=3
-                $task.Principal.RunLevel=0
-                $task.Settings.DisallowStartIfOnBatteries=$false
-                $task.Settings.StopIfGoingOnBatteries=$false
-                $task.Settings.ExecutionTimeLimit='PT0S'
-                $task.Settings.Priority=4
-                $a=$task.Actions.Create(0)
-                $a.Path='rundll32.exe'
-                $a.Arguments='url.dll,FileProtocolHandler "'+$env:MINDOWS_EXE+'"'
-                $folder.RegisterTaskDefinition('Mindows',$task,6,$null,$null,3) | Out-Null
-            } else { $folder.DeleteTask('Mindows',0) }
-            Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Mindows -ErrorAction SilentlyContinue
-            exit 0
-        "#]);
-        let std::result::Result::Ok(path) = std::env::current_exe() else {
-            return false;
-        };
-        cmd.env("MINDOWS_ENABLE", if enable { "1" } else { "0" })
-            .env("MINDOWS_EXE", path);
-        cmd
-    } else {
-        let mut cmd = Command::new(dir.join("schtasks.exe"));
-        cmd.args(["/Query", "/TN", r"\Mindows"]);
-        cmd
-    };
-    cmd.creation_flags(0x08000000)
-        .output()
-        .is_ok_and(|o| o.status.success())
+    TOGGLING.set(toggle);
+    JOB.set(Some(worker));
+    true
 }
-
 fn toggle_login() -> bool {
-    let enabled = !LOGIN.get();
-    if task(Some(enabled)) {
-        LOGIN.set(enabled);
-        true
-    } else {
-        false
+    config::writable() && request_login(HWND_SETTINGS.get(), true)
+}
+unsafe fn finish_login(h: HWND) {
+    if !JOB.with_borrow(|job| job.as_ref().is_some_and(|job| job.is_finished())) {
+        return;
+    }
+    KillTimer(h, LOGIN_TIMER);
+    let result = JOB.take().and_then(|worker| worker.join().ok().flatten());
+    LOGIN.set(result.unwrap_or(false));
+    InvalidateRect(h, null(), 0);
+    if TOGGLING.replace(false) && result.is_none() {
+        MessageBoxW(
+            h,
+            w!("로그인 시 자동 실행을 바꾸지 못했습니다."),
+            w!("Mindows"),
+            MB_ICONWARNING,
+        );
     }
 }
 unsafe fn held() -> u32 {
@@ -569,10 +587,11 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                 scroll(h, SCROLL.get());
             }
             if matches!(PAGE.get(), 0 | AI) {
-                LOGIN.set(task(None));
+                request_login(h, false);
             }
             backdrop(h);
         }
+        WM_TIMER if w == LOGIN_TIMER => finish_login(h),
         WM_TIMER if PAGE.get() == AI && w == ai::TIMER => ai::update(h),
         WM_SETTINGCHANGE | WM_THEMECHANGED => backdrop(h),
         WM_KILLFOCUS => {
