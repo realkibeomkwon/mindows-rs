@@ -65,6 +65,20 @@ unsafe fn refresh(h: HWND) {
 }
 
 unsafe fn arm_clock(h: HWND) -> bool {
+    use windows_sys::Win32::{
+        System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::*,
+    };
+    let mut input = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as _,
+        dwTime: 0,
+    };
+    let idle = !actions::corners_enabled()
+        && !NEEDS_ICONS.get()
+        && GetLastInputInfo(&mut input) != 0
+        && GetTickCount().wrapping_sub(input.dwTime) >= 30_000;
+    if SLOW_MONITOR.get() != idle && SetTimer(h, MONITOR, if idle { 500 } else { 100 }, None) != 0 {
+        SLOW_MONITOR.set(idle);
+    }
     let mut now = SYSTEMTIME::default();
     windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now);
     SetTimer(h, CLEANUP, 1020 - u32::from(now.wMilliseconds), None) != 0
@@ -498,6 +512,7 @@ unsafe fn session(explorer: HWND, pid: u32, created: u32) -> io::Result<bool> {
         PeekMessageW(&mut MSG::default(), null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE);
         return Ok(false);
     }
+    SLOW_MONITOR.set(false);
     if SetTimer(h, MONITOR, 100, None) == 0 || !arm_clock(h) {
         let err = io::Error::last_os_error();
         DestroyWindow(h);

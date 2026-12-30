@@ -454,8 +454,11 @@ fn corner(pt: POINT, width: i32, height: i32) -> Option<usize> {
         None
     }
 }
+pub fn corners_enabled() -> bool {
+    !CORNERS.with_borrow(Vec::is_empty)
+}
 pub unsafe fn poll() {
-    if CORNERS.with_borrow(Vec::is_empty) {
+    if !corners_enabled() {
         return;
     }
     let mut p = POINT::default();

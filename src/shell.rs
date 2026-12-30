@@ -374,7 +374,17 @@ pub unsafe fn event(h: HWND, m: u32, w: usize) -> bool {
     match m {
         WM_HOTKEY => actions::hotkey(w),
         WM_TIMER if w == MONITOR => actions::poll(),
-        WM_TIMER if w == CLEANUP => recheck(),
+        WM_TIMER if w == CLEANUP => {
+            thread_local! { static LAST_CHECK: Cell<Option<Instant>> = const { Cell::new(None) }; }
+            if SHOW_HOOK.get().is_null()
+                || LAST_CHECK
+                    .get()
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+            {
+                LAST_CHECK.set(Some(Instant::now()));
+                recheck();
+            }
+        }
         WM_DISPLAYCHANGE => {
             recheck();
             DISPLAY_CHANGED.set(true);
