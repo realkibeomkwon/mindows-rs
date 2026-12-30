@@ -1,4 +1,5 @@
 mod battery;
+mod bluetooth;
 mod draw;
 mod logo;
 mod menu;
@@ -516,7 +517,9 @@ unsafe fn tooltip(h: HWND) {
     TIP.replace(Some((tip, buffer)));
 }
 unsafe fn tray_click(h: HWND, id: &str, msg: u32, p: POINT) {
-    if id == VOLUME {
+    if id == BLUETOOTH && matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP) {
+        bluetooth::click(h, msg, p);
+    } else if id == VOLUME {
         if msg == WM_LBUTTONDOWN {
             VOLUME_X.set(Some((p.x, Instant::now())));
             actions::keys(MOD_WIN | MOD_CONTROL, b'V' as u16)
@@ -771,7 +774,7 @@ unsafe fn dispatch(h: HWND, msg: u32, wp: usize, lp: isize) {
         return;
     }
     if let Item::Tray(id) = &hit.item {
-        let below = id == VOLUME || matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONUP);
+        let below = id == VOLUME || id == BLUETOOTH || matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONUP);
         tray_click(h, id, msg, if below { anchor } else { p });
         return;
     }

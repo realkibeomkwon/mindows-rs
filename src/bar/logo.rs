@@ -25,6 +25,25 @@ unsafe fn rounded(path: *mut GpPath, x: f32, y: f32, w: f32, h: f32, radius: f32
     GdipClosePathFigure(path);
 }
 
+pub(super) unsafe fn pill(dc: HDC, r: RECT, color: u32) {
+    let g = graphics(dc);
+    if g.is_null() {
+        return;
+    }
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias8x8);
+    let (mut path, mut brush) = (null_mut(), null_mut());
+    GdipCreatePath(FillModeAlternate, &mut path);
+    GdipCreateSolidFill(argb(color), &mut brush);
+    let w = (r.right - r.left) as f32;
+    let h = (r.bottom - r.top) as f32;
+    rounded(path, r.left as f32, r.top as f32, w, h, w.min(h) / 2.);
+    GdipFillPath(g, brush.cast(), path);
+    GdipDeleteBrush(brush.cast());
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
 pub(super) unsafe fn mindows(dc: HDC, height: i32) {
     let g = graphics(dc);
     if g.is_null() {

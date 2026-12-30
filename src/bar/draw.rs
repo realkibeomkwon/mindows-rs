@@ -13,14 +13,14 @@ pub(super) struct Cache {
     hover: Item,
 }
 
-struct Surface {
-    dc: HDC,
+pub(super) struct Surface {
+    pub(super) dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u32,
 }
 impl Surface {
-    unsafe fn new(width: i32, height: i32) -> Option<Self> {
+    pub(super) unsafe fn new(width: i32, height: i32) -> Option<Self> {
         if !(1..=65536).contains(&width)
             || !(1..=16384).contains(&height)
             || width * height > 32_000_000

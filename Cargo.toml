@@ -7,12 +7,15 @@ edition = "2021"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-core = "0.62"
+windows-collections = "0.3"
 windows-numerics = "0.3"
 windows = { version = "0.62.2", features = [
     "Win32_Graphics_DirectWrite",
     "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_UI_Shell_PropertiesSystem",
     "System", "Devices_Power", "UI_Composition_Desktop", "Graphics_Effects", "Win32_System_WinRT_Composition", "Win32_System_WinRT_Graphics_Direct2D",
     "Win32_Media_Audio_Endpoints",
+    "Devices_Radios", "Devices_Bluetooth", "Devices_Enumeration",
+    "Win32_Media_KernelStreaming", "Win32_Devices_FunctionDiscovery",
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Com_StructuredStorage",
