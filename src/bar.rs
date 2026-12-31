@@ -867,6 +867,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
             }
         }
         WM_MOUSEMOVE..=WM_MOUSEWHEEL | WM_MOUSELEAVE => dispatch(h, m, wp, lp),
+        _ if menu::alt_f4(m, wp, lp) => {
+            if (lp >> 16) as u32 & KF_REPEAT == 0 {
+                crate::launch::shutdown_dialog(h);
+            }
+        }
         WM_CLOSE => shell::quit(),
         _ => return DefWindowProcW(h, m, wp, lp),
     }

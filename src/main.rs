@@ -121,6 +121,14 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
         return 0;
     }
     let (explorer, pid) = EXPLORER.get();
+    if m == WM_COMMAND {
+        // Shell.Application.ShutdownWindows posts command 506 to the first Shell_TrayWnd.
+        if w == 506 && l == 0 && valid_shell(explorer, pid) {
+            AllowSetForegroundWindow(pid);
+            PostMessageW(explorer, m, w, l);
+        }
+        return 0;
+    }
     let mut result = 0;
     if (m == WM_COPYDATA || (WM_USER..0xc000).contains(&m)) && !explorer.is_null() {
         // Relay first, including AppBar messages. Never keep a COPYDATA pointer after return.
@@ -497,6 +505,7 @@ unsafe fn session(explorer: HWND, pid: u32, created: u32) -> io::Result<bool> {
     let h = host()?;
 
     ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
+    ChangeWindowMessageFilterEx(h, WM_COMMAND, MSGFLT_ALLOW, null_mut());
     ChangeWindowMessageFilterEx(h, created, MSGFLT_ALLOW, null_mut());
     EXPLORER.set((explorer, pid));
     refresh(h);

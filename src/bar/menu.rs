@@ -28,6 +28,7 @@ unsafe fn add(menu: HMENU, id: usize, title: &str, flags: u32) {
     }
 }
 unsafe fn logo(menu: HMENU, right: bool) {
+    let shutdown = (6, "시스템 종료...\tAlt+F4");
     let normal = &[
         (1, "이 PC에 관하여"),
         (0, ""),
@@ -36,7 +37,7 @@ unsafe fn logo(menu: HMENU, right: bool) {
         (0, ""),
         (4, "잠자기"),
         (5, "재시동..."),
-        (6, "시스템 종료..."),
+        shutdown,
         (0, ""),
         (7, "화면 잠금\tWin+L"),
         (8, "로그아웃..."),
@@ -63,7 +64,7 @@ unsafe fn logo(menu: HMENU, right: bool) {
         (22, "검색"),
         (23, "실행"),
         (0, ""),
-        (6, "시스템 종료"),
+        shutdown,
         (5, "재시동"),
         (4, "잠자기"),
         (8, "로그아웃"),
@@ -73,6 +74,28 @@ unsafe fn logo(menu: HMENU, right: bool) {
     let items: &[(usize, &str)] = if right { power } else { normal };
     for &(id, title) in items {
         add(menu, id, title, 0)
+    }
+}
+#[test]
+fn both_logo_menus_show_the_shutdown_shortcut() {
+    unsafe {
+        for right in [false, true] {
+            let menu = CreatePopupMenu();
+            logo(menu, right);
+            let mut title = [0; 64];
+            let len = GetMenuStringW(
+                menu,
+                6,
+                title.as_mut_ptr(),
+                title.len() as i32,
+                MF_BYCOMMAND,
+            );
+            DestroyMenu(menu);
+            assert_eq!(
+                String::from_utf16_lossy(&title[..len as usize]),
+                "시스템 종료...\tAlt+F4"
+            );
+        }
     }
 }
 unsafe extern "system" fn collect(h: HWND, p: LPARAM) -> i32 {
@@ -152,6 +175,52 @@ unsafe fn battery(menu: HMENU) {
 
 thread_local! {
     static DISMISSED: Cell<Option<(HWND, Item, Option<u32>)>> = const { Cell::new(None) };
+    static SHUTDOWN_SELECTED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn alt_f4(msg: u32, key: WPARAM, data: LPARAM) -> bool {
+    msg == WM_SYSKEYDOWN && key == VK_F4 as usize && (data >> 16) as u32 & KF_ALTDOWN != 0
+}
+
+unsafe extern "system" fn logo_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 {
+        let msg = &*(lp as *const MSG);
+        if alt_f4(msg.message, msg.wParam, msg.lParam) {
+            SHUTDOWN_SELECTED.set(true);
+            EndMenu();
+            return 1;
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
+unsafe fn logo_hook() -> HHOOK {
+    SetWindowsHookExW(
+        WH_MSGFILTER,
+        Some(logo_key),
+        null_mut(),
+        windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+    )
+}
+
+#[test]
+fn logo_filter_only_selects_shutdown_for_alt_f4() {
+    unsafe {
+        let hook = logo_hook();
+        assert!(!hook.is_null());
+        let mut msg = MSG {
+            message: WM_KEYDOWN,
+            wParam: VK_F4 as usize,
+            ..Default::default()
+        };
+        CallMsgFilterW(&msg, MSGF_MENU as i32);
+        assert!(!SHUTDOWN_SELECTED.take());
+        msg.message = WM_SYSKEYDOWN;
+        msg.lParam = (KF_ALTDOWN << 16) as isize;
+        CallMsgFilterW(&msg, MSGF_MENU as i32);
+        UnhookWindowsHookEx(hook);
+        assert!(SHUTDOWN_SELECTED.take());
+    }
 }
 
 pub(super) fn dismiss_click(owner: HWND, item: &Item, msg: u32, time: u32) -> bool {
@@ -334,7 +403,15 @@ pub(super) unsafe fn show(owner: HWND, item: Item, p: POINT, right: bool) {
         }
     }
     SetForegroundWindow(owner);
-    let id = crate::popup::track(menu, flags, p.x, p.y, owner) as usize;
+    // TrackPopupMenu runs its own keyboard loop. Only filter this thread's logo menu.
+    let hook = (item == Item::Logo).then(|| logo_hook());
+    let mut id = crate::popup::track(menu, flags, p.x, p.y, owner) as usize;
+    if let Some(hook) = hook.filter(|h| !h.is_null()) {
+        UnhookWindowsHookEx(hook);
+        if SHUTDOWN_SELECTED.take() {
+            id = 6;
+        }
+    }
     PostMessageW(owner, WM_NULL, 0, 0);
     if id == 0 {
         // TrackPopupMenu can leave the dismissing press queued for the bar.
@@ -371,9 +448,7 @@ pub(super) unsafe fn show(owner: HWND, item: Item, p: POINT, right: bool) {
         5 if confirm(owner, "지금 재시동하시겠습니까?") => {
             launch("shutdown.exe", "/r /t 0", false)
         }
-        6 if confirm(owner, "지금 시스템을 종료하시겠습니까?") => {
-            launch("shutdown.exe", "/s /t 0", false)
-        }
+        6 => crate::launch::shutdown_dialog(owner),
         7 => {
             LockWorkStation();
         }

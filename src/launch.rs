@@ -21,8 +21,7 @@ use windows_sys::{
     },
 };
 
-// Explorer launches ordinary apps with the desktop user's token, without inheriting UIAccess.
-unsafe fn via_explorer(path: &str, args: &str, admin: bool) -> windows::core::Result<()> {
+unsafe fn explorer() -> windows::core::Result<IShellDispatch2> {
     let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
     let mut missing = VARIANT::from(DISP_E_PARAMNOTFOUND.0);
     (*missing.Anonymous.Anonymous).vt = VT_ERROR;
@@ -41,6 +40,23 @@ unsafe fn via_explorer(path: &str, args: &str, admin: bool) -> windows::core::Re
     if pid != 0 {
         AllowSetForegroundWindow(pid);
     }
+    Ok(shell)
+}
+
+pub unsafe fn shutdown_dialog(owner: windows_sys::Win32::Foundation::HWND) {
+    if let Err(error) = explorer().and_then(|shell| shell.ShutdownWindows()) {
+        MessageBoxW(
+            owner,
+            wide(&format!("시스템 종료 창을 열 수 없습니다.\n\n{error}")).as_ptr(),
+            w!("Mindows"),
+            MB_ICONWARNING,
+        );
+    }
+}
+
+// Explorer launches ordinary apps with the desktop user's token, without inheriting UIAccess.
+unsafe fn via_explorer(path: &str, args: &str, admin: bool) -> windows::core::Result<()> {
+    let shell = explorer()?;
     let verb = if admin {
         VARIANT::from("runas")
     } else {
@@ -67,6 +83,10 @@ fn fallback<'a>(path: &'a str, args: &'a str, admin: bool) -> (&'a str, &'a str,
     }
 }
 
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
 pub unsafe fn open(path: &str, args: &str, admin: bool) {
     if path.is_empty()
         || path.contains('\0')
@@ -76,7 +96,6 @@ pub unsafe fn open(path: &str, args: &str, admin: bool) {
         return;
     }
     let (file, params, runas) = fallback(path, args, admin);
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
     let file = wide(file);
     let params = wide(params);
     let mut info = SHELLEXECUTEINFOW {
