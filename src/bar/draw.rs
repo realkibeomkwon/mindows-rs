@@ -64,6 +64,18 @@ impl Drop for Surface {
     }
 }
 
+pub(crate) unsafe fn paint_buffered(h: HWND, dc: HDC, paint: impl Fn(HDC)) {
+    let mut r = RECT::default();
+    GetClientRect(h, &mut r);
+    if let Some(buffer) = Surface::new(r.right, r.bottom) {
+        paint(buffer.dc);
+        if BitBlt(dc, 0, 0, r.right, r.bottom, buffer.dc, 0, 0, SRCCOPY) != 0 {
+            return;
+        }
+    }
+    paint(dc);
+}
+
 // The WPF shadow has a 28 DIP blur radius and an 8 DIP downward offset.
 fn shade(x: f32, y: f32, edge: f32, r: f32) -> u32 {
     let distance = |y: f32| x.max(0.).hypot((y.abs() - edge).max(0.)) - r;

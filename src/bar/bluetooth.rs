@@ -302,15 +302,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: usize, lp: isize) -> isize {
             PANEL.with_borrow(|panel| {
                 if let Some(p) = panel {
                     let dpi = GetDpiForWindow(h) as i32;
-                    let mut r = RECT::default();
-                    GetClientRect(h, &mut r);
-                    if let Some(buffer) = draw::Surface::new(r.right, r.bottom) {
-                        paint(buffer.dc, dpi, p, light);
-                        if BitBlt(dc, 0, 0, r.right, r.bottom, buffer.dc, 0, 0, SRCCOPY) != 0 {
-                            return;
-                        }
-                    }
-                    paint(dc, dpi, p, light);
+                    paint_buffered(h, dc, |dc| paint(dc, dpi, p, light));
                 }
             });
             crate::popup::frame(h, light);

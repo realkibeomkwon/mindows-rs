@@ -41,6 +41,7 @@ struct Panel {
     anchor: POINT,
     first: usize,
     count: usize,
+    last_check: (u64, bool),
 }
 
 fn until(reset: u64, now: u64) -> String {
@@ -67,6 +68,15 @@ fn scale(h: HWND, v: i32) -> i32 {
     unsafe { (v * GetDpiForWindow(h) as i32 + 48) / 96 }
 }
 impl Panel {
+    fn needs_repaint(&mut self, now: u64, light: bool) -> bool {
+        let (previous, was_light) = std::mem::replace(&mut self.last_check, (now, light));
+        light != was_light
+            || self.provider.windows[self.first..self.first + self.count]
+                .iter()
+                .filter_map(|window| window.reset)
+                .any(|reset| until(reset, previous) != until(reset, now))
+    }
+
     fn base(&self) -> i32 {
         76 + if self.provider.error.is_empty() {
             0
@@ -158,6 +168,7 @@ unsafe fn create(data: Provider, p: POINT) -> Option<HWND> {
         anchor: p,
         first: 0,
         count: 0,
+        last_check: (super::now(), crate::shell::light()),
     }));
     for (i, label) in ACTIONS.iter().enumerate() {
         let child = CreateWindowExW(
@@ -250,7 +261,10 @@ pub(super) unsafe fn update() {
     });
     if changed {
         position(h);
-    } else {
+    } else if PANEL.with_borrow_mut(|p| {
+        p.as_mut()
+            .is_some_and(|panel| panel.needs_repaint(super::now(), crate::shell::light()))
+    }) {
         InvalidateRect(h, null(), 0);
     }
 }
@@ -402,7 +416,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let light = crate::shell::light();
             PANEL.with_borrow(|p| {
                 if let Some(panel) = p {
-                    paint(panel, h, dc, light)
+                    crate::bar::paint_buffered(h, dc, |dc| paint(panel, h, dc, light));
                 }
             });
             crate::popup::frame(h, light);
@@ -628,7 +642,7 @@ fn popup_rows_and_actions() {
                 minutes: Some(300),
                 label: "세션".into(),
                 used: 25.,
-                reset: Some(super::now() + 120)
+                reset: Some(250)
             };
             2
         ],
@@ -644,6 +658,12 @@ fn popup_rows_and_actions() {
         let old = SelectObject(dc, bmp);
         PANEL.with_borrow_mut(|p| {
             let panel = p.as_mut().unwrap();
+            panel.last_check = (100, true);
+            assert!(!panel.needs_repaint(101, true));
+            assert!(panel.needs_repaint(131, true));
+            assert!(!panel.needs_repaint(132, true));
+            assert!(panel.needs_repaint(133, false));
+            assert!(panel.needs_repaint(250, false));
             paint(panel, h, dc, true);
             let sample = |x| GetPixel(dc, scale(h, x), scale(h, 100));
             assert_eq!(sample(200), 0x7fa310);
